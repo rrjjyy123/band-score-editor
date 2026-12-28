@@ -20,6 +20,7 @@ Audiveris 찾는 순서
   (Audiveris 5.11은 Java 25 이상이 필요하다. 더 낮은 Java면 이유를 알려 주고 멈춘다)
 vendor 위치는 환경 변수 BAND_SCORE_VENDOR > PyInstaller 묶음 안(_MEIPASS/vendor) > band-score/vendor 순.
 """
+import dataclasses
 import os
 import re
 import shutil
@@ -30,12 +31,14 @@ import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image
 
 from . import drums
 from . import repeats
 from . import tab
+from . import tempo
 from . import prepare as prep
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +51,8 @@ STEP_RE = re.compile(r"\[book#(\d+)\]\s+StepMonitoring\s+\d+\s+\|\s+(\w+)")
 PREPARE_SHARE = 0.08    # 진행률에서 전처리가 차지하는 몫
 EXPORT_SHARE = 0.04     # 마지막 내보내기 몫
 TIMEOUT = 30 * 60       # 초. 한 페이지에 30~60초 걸리므로 넉넉하게
+PAGE_TIMEOUT = 5 * 60   # 초. 쪽이 많거나 메모리가 모자란 컴퓨터에서는 쪽마다 이만큼까지 기다린다
+LOW_MEMORY = 1.0        # GB. 남은 메모리가 이보다 적으면 엔진이 디스크를 메모리 대신 써서 몇 배 느려진다
 
 
 class OmrError(RuntimeError):
@@ -60,7 +65,7 @@ class OmrCancelled(OmrError):
 
 def vendor_dir():
     if os.environ.get("BAND_SCORE_VENDOR"):
-        return os.environ["BAND_SCORE_VENDOR"]
+        return os.path.abspath(os.environ["BAND_SCORE_VENDOR"])
     if getattr(sys, "frozen", False):
         return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "vendor")
     return os.path.join(ROOT, "vendor")
@@ -140,8 +145,71 @@ def _ocr_options():
     langs = [n[:-12] for n in sorted(os.listdir(tess)) if n.endswith(".traineddata")] if os.path.isdir(tess) else []
     if not langs:
         return [], None
-    env = dict(os.environ, TESSDATA_PREFIX=tess)
+    # 글자 인식(Tesseract)은 한글이 든 경로를 못 연다. exe 폴더 이름이 '밴드악보편집기'라 exe에서만 코드 이름·가사를 통째로
+    # 못 읽었다 → 엔진을 vendor 폴더에서 켜고(_run의 cwd) 상대 경로로 알려 준다
+    env = dict(os.environ, TESSDATA_PREFIX="tessdata")
     return ["-constant", "org.audiveris.omr.text.Language.defaultSpecification=" + "+".join(langs)], env
+
+
+def _memory():
+    """(전체, 남은) 메모리 GB. 알 수 없으면 (None, None)."""
+    try:
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (n, ctypes.c_ulonglong) for n in ("total", "free", "page_total", "page_free", "virt", "virt_free", "ext")]
+        st = Status()
+        st.length = ctypes.sizeof(Status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None, None
+        return st.total / 2 ** 30, st.free / 2 ** 30
+    except Exception:       # 윈도우가 아니면
+        return None, None
+
+
+def _drop_pdf_cache():
+    try:
+        import pymupdf
+        pymupdf.TOOLS.store_shrink(100)
+    except Exception:   # 캐시를 못 비워도 인식에는 지장 없다
+        pass
+
+
+def _pages_at_once(free, n_pages):
+    """한꺼번에 읽을 쪽수. 엔진은 쪽마다 0.7GB쯤 쓴다. 메모리가 허락하는 만큼만(모두 한꺼번에 돌리면 메모리를 다 써서 오히려 몇 배 느리다)."""
+    if free is None:
+        return 1
+    return max(1, min(int((free + 0.3) / 0.7), 4, (os.cpu_count() or 1) // 2, n_pages))
+
+
+def _engine_options(env, total, free, n_pages):
+    """(엔진 옵션, 환경 변수). 결과는 같고 시간·메모리만 다르다(같은 2쪽: 배포판 설정 184초·1.7GB → 메모리 절약 104초·0.8GB → 두 쪽씩 54초).
+    메모리 12GB 미만인 컴퓨터는 아껴 쓰게 한다. 배포판 설정은 8GB까지 잡도록 되어 있어 다른 프로그램과 서로 메모리를 밀어낸다."""
+    if (env or os.environ).get("_JAVA_OPTIONS"):
+        return [], env
+    java = ["-Xms256m", "-Xmx3g", "-XX:+UseSerialGC"] if total is not None and total < 12 else []
+    args, k = [], _pages_at_once(free, n_pages)
+    if k > 1:
+        # 엔진은 '모든 쪽 한꺼번에'만 있고 쪽수를 정하는 설정이 없다. 쓸 수 있는 코어 수를 줄이면 그만큼씩만 한다
+        args = ["-constant", "org.audiveris.omr.sheet.Book.processAllStubsInParallel=true"]
+        java.append(f"-XX:ActiveProcessorCount={k}")
+    return args, dict(env or os.environ, _JAVA_OPTIONS=" ".join(java)) if java else env
+
+
+def _step_limit(free):
+    """엔진은 한 단계가 120초를 넘으면 그 쪽을 통째로 포기한다. 메모리가 모자라 디스크를 오가면 1초짜리 단계도 이 제한에 걸려
+    쪽이 빠지거나 다시 읽느라 몇 배 걸렸다. 느려도 끝까지 읽도록 늘린다(전체 시간 제한은 _run이 따로 본다)."""
+    return ["-constant", f"org.audiveris.omr.Main.sheetStepTimeOut={300 if free is not None and free > 3 else 900}"]
+
+
+def _left_text(done, n_pages, frac, spent):
+    """'악보 인식 중 (6쪽 중 2쪽 끝남) · 약 3분 남음'. 조금 읽은 뒤부터 남은 시간을 어림한다."""
+    text = f"악보 인식 중 ({n_pages}쪽 중 {done}쪽 끝남)"
+    if frac < 0.15 or spent < 15:
+        return text
+    left = spent * (1 - frac) / frac
+    return text + (f" · 약 {round(left / 60)}분 남음" if left >= 90 else " · 1분쯤 남음")
 
 
 def _kill_tree(p):
@@ -164,19 +232,25 @@ def _run(cmd, n_pages, log_path, on_progress, env=None, cancel=None):
     span = 1 - PREPARE_SHARE - EXPORT_SHARE
     last = PREPARE_SHARE
     with open(log_path, "w", encoding="utf-8") as log, \
-            subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags, env=env) as p:
+            subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags, env=env,
+                             cwd=vendor_dir() if os.path.isdir(vendor_dir()) else None) as p:
         tail = []
+        at = {}     # 쪽 → 끝낸 단계 수(여러 쪽을 한꺼번에 읽으면 로그에 섞여 나온다)
         # 감시: 아래의 로그 읽기는 Audiveris가 아무것도 안 쓰고 멈추면 영영 기다린다. 따로 도는 감시가
         # 시간 초과나 취소 요청을 보고 프로세스를 끝내면 로그 읽기도 끝난다
         stopped = {"why": None}
         done = threading.Event()
+        begin = time.monotonic()
+        limit = max(TIMEOUT, PAGE_TIMEOUT * n_pages)
+        free = _memory()[1]
+        slow = " · 컴퓨터 메모리가 부족해 느립니다. 안 쓰는 프로그램을 닫으면 빨라집니다" if free is not None and free < LOW_MEMORY else ""
 
         def watch():
             start = time.monotonic()
             while not done.wait(0.3):
                 if cancel is not None and cancel.is_set():
                     stopped["why"] = "cancel"
-                elif time.monotonic() - start > TIMEOUT:
+                elif time.monotonic() - start > limit:
                     stopped["why"] = "timeout"
                 if stopped["why"]:
                     _kill_tree(p)
@@ -191,10 +265,13 @@ def _run(cmd, n_pages, log_path, on_progress, env=None, cancel=None):
                 m = STEP_RE.search(line)
                 if m and on_progress and m.group(2) in STEPS:
                     sheet, step = int(m.group(1)), STEPS.index(m.group(2))
-                    frac = PREPARE_SHARE + span * ((sheet - 1) + step / len(STEPS)) / n_pages
+                    at[sheet] = max(at.get(sheet, 0), step + (step == len(STEPS) - 1))
+                    read = sum(at.values()) / len(STEPS) / n_pages
+                    frac = PREPARE_SHARE + span * read
                     if frac > last:
                         last = frac
-                        on_progress(frac, f"악보 인식 중 ({sheet}/{n_pages}쪽, {m.group(2)})")
+                        on_progress(frac, _left_text(sum(v == len(STEPS) for v in at.values()), n_pages, read,
+                                                     time.monotonic() - begin) + slow)
                 elif "Exporting" in line and on_progress:
                     on_progress(1 - EXPORT_SHARE, "MusicXML로 내보내는 중")
             p.wait(timeout=60)
@@ -206,7 +283,7 @@ def _run(cmd, n_pages, log_path, on_progress, env=None, cancel=None):
         if stopped["why"] == "cancel":
             raise OmrCancelled("인식을 취소했습니다.")
         if stopped["why"] == "timeout":
-            raise OmrError(f"인식이 {TIMEOUT // 60}분 안에 끝나지 않아 멈췄습니다.")
+            raise OmrError(f"인식이 {limit // 60}분 안에 끝나지 않아 멈췄습니다.")
     return p.returncode, tail
 
 
@@ -304,6 +381,18 @@ def _recognize_vector(pdf_path, out_dir, stem, on_progress):
 
 
 def recognize(pdf_path, out_dir, on_progress=None, cancel=None):
+    """악보를 인식하고(_recognize), PDF에 글자로 적힌 빠르기를 결과에 넣는다."""
+    result = _recognize(pdf_path, out_dir, on_progress, cancel)
+    try:
+        info = tempo.add(pdf_path, result)
+    except Exception as e:  # 빠르기를 못 읽어도 인식 결과는 그대로 쓴다
+        info = repr(e)
+    with open(os.path.splitext(result)[0] + ".omr.log", "a", encoding="utf-8") as log:
+        log.write(f"\n[band-score] 글자로 적힌 빠르기: {info}\n")
+    return result
+
+
+def _recognize(pdf_path, out_dir, on_progress=None, cancel=None):
     """PDF/PNG 악보를 인식해 out_dir에 MusicXML(.musicxml)을 만들고 그 경로를 돌려준다.
     on_progress(0~1 실수, 한국어 설명)은 선택. 실패하면 OmrError.
     cancel(threading.Event)이 켜지면 멈추고 OmrCancelled."""
@@ -313,6 +402,7 @@ def recognize(pdf_path, out_dir, on_progress=None, cancel=None):
 
     if not os.path.exists(pdf_path):
         raise OmrError("파일이 없습니다: " + pdf_path)
+    pdf_path, out_dir = os.path.abspath(pdf_path), os.path.abspath(out_dir)     # 엔진은 다른 폴더에서 켜진다
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(pdf_path))[0]
     # Finale(Maestro 글꼴) 벡터 PDF는 그림으로 바꾸지 않고 PDF 안의 글자·선에서 바로 읽는다(빠르고 정확)
@@ -371,25 +461,61 @@ def recognize(pdf_path, out_dir, on_progress=None, cancel=None):
         # 확대한 페이지가 Audiveris 기본 한도(2천만 픽셀)를 넘을 수 있어 prepare의 상한까지 올린다
         limit = f"org.audiveris.omr.step.LoadStep.maxPixelCount={prep.MAX_PIXELS}"
         ocr_args, env = _ocr_options()
-        code, tail = _run([*cmd, "-batch", "-export", "-constant", limit, *ocr_args, "-output", out, "--", book],
+        # 엔진이 쓸 메모리를 비켜 준다: 쪽 그림은 접고, PDF를 그림으로 바꿀 때 쌓인 캐시(수백 MB)는 비운다
+        unfold = tab.fold(tabs)
+        _drop_pdf_cache()
+        total, free = _memory()
+        ocr_args = [*ocr_args, *_step_limit(free)]
+        plain_env = env
+        fast, env = _engine_options(plain_env, total, free, len(pages))
+        code, tail = _run([*cmd, "-batch", "-export", "-constant", limit, *ocr_args, *fast, "-output", out, "--", book],
                           len(pages), os.path.join(out_dir, stem + ".omr.log"), on_progress, env, cancel)
         result = os.path.join(out_dir, stem + ".musicxml")
         mxls = _exported(out)
         failed = _failed_sheets(os.path.join(out_dir, stem + ".omr.log")) if not mxls else []
         if failed and len(failed) < len(pages):
-            # Audiveris가 한 쪽에서 멈추면(내부 오류) 책 전체를 못 내보낸다 — 그 쪽만 빼고 다시 인식한다
+            # Audiveris가 한 쪽에서 멈추면(내부 오류) 책 전체를 못 내보낸다. 같은 쪽도 크기를 조금 바꾸면 읽히는 일이 많아
+            # 멈춘 쪽만 따로 여러 크기로 시험해 되는 크기로 바꾸고, 끝내 안 되면 그 쪽만 뺀다
             check_cancel()
             drop = {n - 1 for n in failed}
-            lost = [k for i, k in enumerate(kept) if i in drop]
-            kept = [k for i, k in enumerate(kept) if i not in drop]
-            pages = [pg for i, pg in enumerate(pages) if i not in drop]
+            if on_progress:
+                on_progress(PREPARE_SHARE, f"멈춘 쪽을 크기를 바꿔 다시 읽는 중 ({len(drop)}쪽)")
+
+            def attempt(job):
+                i, z = job
+                d = os.path.join(work, f"retry_{i}_{z}")
+                os.makedirs(d, exist_ok=True)
+                png, tif = os.path.join(d, "page.png"), os.path.join(d, "book.tif")
+                with Image.open(pages[i].path) as im:
+                    im.convert("L").resize((round(im.width * z), round(im.height * z)), Image.LANCZOS).point(
+                        lambda v: 255 if v > 140 else 0).save(png)
+                one = dataclasses.replace(pages[i], path=png)
+                _make_book([one], tif)
+                _run([*cmd, "-batch", "-export", "-constant", limit, *ocr_args, "-output", os.path.join(d, "out"), "--", tif],
+                     1, os.path.join(d, "log.txt"), None, _engine_options(plain_env, total, free, 1)[1], cancel)
+                return i, one if _exported(os.path.join(d, "out")) else None
+
+            fixed = {}
+            for i in sorted(drop):
+                # 메모리가 넉넉하면 두 크기를 한꺼번에, 모자라면 하나씩(엔진 둘이 서로 메모리를 밀어내면 훨씬 느리다)
+                both = free is None or free > 3
+                for zs in ((0.92, 1.06), (0.85, 1.12)) if both else ((0.92,), (1.06,), (0.85,), (1.12,)):
+                    with ThreadPoolExecutor(len(zs)) as ex:
+                        good = [one for _, one in ex.map(attempt, [(i, z) for z in zs]) if one]
+                    check_cancel()
+                    if good:
+                        fixed[i] = good[0]
+                        break
+            lost = [k for i, k in enumerate(kept) if i in drop and i not in fixed]
+            kept = [k for i, k in enumerate(kept) if i not in drop or i in fixed]
+            pages = [fixed.get(i, pg) for i, pg in enumerate(pages) if i not in drop or i in fixed]
             shutil.rmtree(out, ignore_errors=True)
             _make_book(pages, book)
-            code, tail = _run([*cmd, "-batch", "-export", "-constant", limit, *ocr_args, "-output", out, "--", book],
+            code, tail = _run([*cmd, "-batch", "-export", "-constant", limit, *ocr_args, *fast, "-output", out, "--", book],
                               len(pages), os.path.join(out_dir, stem + ".omr.log"), on_progress, env, cancel)
             mxls = _exported(out)
             with open(os.path.join(out_dir, stem + ".omr.log"), "a", encoding="utf-8") as log:
-                log.write(f"\n[band-score] Audiveris가 멈춘 쪽을 빼고 다시 인식: 원본 {[skipped + 1 for skipped in lost]}쪽 제외\n")
+                log.write(f"\n[band-score] Audiveris가 멈춘 쪽: 크기를 바꿔 되살림 {len(fixed)}쪽, 제외한 원본 쪽 {[k + 1 for k in lost]}\n")
         if not mxls:
             raise OmrError(f"Audiveris가 MusicXML을 만들지 못했습니다(코드 {code}).\n" + "\n".join(tail[-10:]))
         with open(result, "wb") as f:
@@ -428,6 +554,7 @@ def recognize(pdf_path, out_dir, on_progress=None, cancel=None):
             log.write(f"\n[band-score] 숨은 오선 단의 파트 바로잡음: {hidden}\n")
         if tabs:
             try:
+                unfold()
                 info = tab.add_to_result(tabs, result, {orig: i for i, orig in enumerate(kept)})
             except Exception as e:  # TAB 합치기가 실패해도 Audiveris 결과는 그대로 쓴다
                 info = {"error": repr(e)}

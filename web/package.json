@@ -9,7 +9,8 @@
     "test": "vitest run",
     "assemble-band": "rolldown scripts/assemble-band.ts --platform node --format esm --file scripts/.out/assemble-band.mjs && node scripts/.out/assemble-band.mjs",
     "convert-omr": "rolldown scripts/convert-omr.ts --platform node --format esm --file scripts/.out/convert-omr.mjs && node scripts/.out/convert-omr.mjs",
-    "compare-truth": "rolldown scripts/compare-truth.ts --platform node --format esm --file scripts/.out/compare-truth.mjs && node scripts/.out/compare-truth.mjs"
+    "compare-truth": "rolldown scripts/compare-truth.ts --platform node --format esm --file scripts/.out/compare-truth.mjs && node scripts/.out/compare-truth.mjs",
+    "bench-review": "rolldown scripts/bench-review.ts --platform node --format esm --file scripts/.out/bench-review.mjs && node scripts/.out/bench-review.mjs"
   },
   "dependencies": {
     "@coderline/alphatab": "1.8.4"

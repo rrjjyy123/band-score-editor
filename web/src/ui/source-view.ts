@@ -1,8 +1,16 @@
 // '원본 보기': 인식한 악보 옆에 원본 PDF·사진 쪽을 나란히 놓고, 커서가 있는 줄(단)을 원본에서 짚어 준다.
 // 인식이 틀린 곳을 원본과 눈으로 대조해 고치는 것이 인식 뒤 작업의 대부분이라, 창을 오가지 않게 한 화면에 둔다.
 
-/** 원본의 단 하나: [원본 쪽 번호, 위 y(0~1, 모르면 -1), 아래 y, 첫 마디 순번, 마디 수] */
-export type SourceSystem = [number, number, number, number, number];
+/** 원본의 단 하나: [원본 쪽 번호, 위 y(0~1, 모르면 -1), 아래 y, 첫 마디 순번, 마디 수, 마디 경계 x(0~1, 마디 수 + 1개. 예전 파일에는 없음), 파트마다의 세로 자리 {파일 안의 파트 순번: [위 y, 아래 y]}] */
+export type SourceSystem = [number, number, number, number, number, number[]?, Record<string, [number, number]>?];
+
+/** 단에서 마디의 가로 범위. 경계를 모르는 예전 파일은 고르게 나눠 어림한다 */
+export function barSpan(sys: SourceSystem, bar: number): [number, number] {
+  const k = Math.min(sys[4] - 1, Math.max(0, bar - sys[3]));
+  const xs = sys[5];
+  if (xs && xs.length > k + 1) return [xs[k], xs[k + 1]];
+  return [0.08 + (0.88 * k) / sys[4], 0.08 + (0.88 * (k + 1)) / sys[4]];
+}
 
 export interface SourceRef {
   /** 원본 파일 경로 (exe에서 다시 읽을 때) */
@@ -31,10 +39,10 @@ export class SourceView {
       const x = (e.clientX - r.left) / r.width;
       const hit = this.systemAt(Number(page.dataset.page), y);
       if (hit < 0) return;
-      const [, , , first, count] = this.systems[hit];
-      // 단 안에서는 가로 위치로 마디를 어림한다 (왼쪽 8%는 음자리표·이름 자리)
-      const k = Math.min(count - 1, Math.max(0, Math.floor(((x - 0.08) / 0.9) * count)));
-      this.onPick(first + k);
+      const sys = this.systems[hit];
+      let k = 0;
+      while (k < sys[4] - 1 && x > barSpan(sys, sys[3] + k)[1]) k++;
+      this.onPick(sys[3] + k);
     });
   }
 
@@ -56,7 +64,7 @@ export class SourceView {
     this.systems = systems;
     this.current = -1;
     this.box.innerHTML = pages
-      .map((src, i) => `<div class="source-page" data-page="${i}"><img src="${src}" alt="원본 ${i + 1}쪽" draggable="false" loading="lazy" decoding="async"><div class="source-mark" hidden></div></div>`)
+      .map((src, i) => `<div class="source-page" data-page="${i}"><img src="${src}" alt="원본 ${i + 1}쪽" draggable="false" loading="lazy" decoding="async"><div class="source-mark" hidden></div><div class="source-bar" hidden></div></div>`)
       .join('');
     this.applyZoom();
   }
@@ -115,6 +123,21 @@ export class SourceView {
     let i = this.systemOfBar(bar);
     if (i < 0 && this.systems.length) i = bar < this.systems[0][3] ? 0 : this.systems.length - 1;
     this.highlight(i, false);
+    this.markBar(bar, i);
+  }
+
+  /** 단 안에서 그 마디만 테두리로 짚는다 */
+  private markBar(bar: number, i: number) {
+    this.box.querySelectorAll<HTMLElement>('.source-bar').forEach((m) => (m.hidden = true));
+    const sys = this.systems[i];
+    if (!sys || bar < sys[3] || bar >= sys[3] + sys[4]) return;
+    const el = this.box.querySelector<HTMLElement>(`.source-page[data-page="${sys[0]}"] .source-bar`);
+    if (!el) return;
+    const [a, b] = this.span(i);
+    const [x0, x1] = barSpan(sys, bar);
+    const pad = Math.max(0.006, (b - a) * 0.2);
+    Object.assign(el.style, { left: `${x0 * 100}%`, width: `${(x1 - x0) * 100}%`, top: `${Math.max(0, a - pad) * 100}%`, height: `${(b - a + pad * 2) * 100}%` });
+    el.hidden = false;
   }
 
   private highlight(i: number, force: boolean) {
@@ -134,7 +157,9 @@ export class SourceView {
     mark.hidden = false;
     const scroller = this.box;
     const target = page.offsetTop + page.offsetHeight * (a + b) * 0.5 - scroller.clientHeight / 2;
-    scroller.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+    // 가까우면 부드럽게, 멀면(다른 쪽) 바로: 수십 마디를 건너뛸 때 화면이 길게 흐르지 않게
+    const top = Math.max(0, target);
+    scroller.scrollTo({ top, behavior: Math.abs(top - scroller.scrollTop) < scroller.clientHeight ? 'smooth' : 'instant' });
   }
 }
 
@@ -144,19 +169,29 @@ export class SourceView {
  */
 export function mapSystems(systems: SourceSystem[], origin: (number | null)[]): SourceSystem[] {
   const out: SourceSystem[] = [];
-  for (const [page, y0, y1, first, count] of systems) {
+  for (const [page, y0, y1, first, count, xs, parts] of systems) {
     let start = -1;
     for (let f = 0; f <= origin.length; f++) {
       const o = f < origin.length ? origin[f] : null;
       const inside = o !== null && o >= first && o < first + count;
       if (inside && start < 0) start = f;
       if (!inside && start >= 0) {
-        out.push([page, y0, y1, start, f - start]);
+        const a = origin[start]! - first;
+        const n = f - start;
+        // 이어진 덩어리가 파트에서도 차례대로일 때만 마디 경계를 옮긴다
+        const inOrder = origin.slice(start, f).every((v, i) => v === first + a + i);
+        const edges = xs && inOrder ? xs.slice(a, a + n + 1) : undefined;
+        out.push(parts ? [page, y0, y1, start, n, edges, parts] : edges ? [page, y0, y1, start, n, edges] : [page, y0, y1, start, n]);
         start = -1;
       }
     }
   }
   return out.sort((a, b) => a[3] - b[3]);
+}
+
+/** 단 정보: 앞 다섯 칸은 숫자. 마디 경계 x·파트 자리는 예전 파일에 없을 수 있다 (여기서 다섯 칸만 받으면 새 파일의 원본 자리가 통째로 사라진다) */
+function isSystem(r: unknown): boolean {
+  return Array.isArray(r) && r.length >= 5 && r.slice(0, 5).every((v) => typeof v === 'number') && (r[5] == null || Array.isArray(r[5])) && (r[6] == null || typeof r[6] === 'object');
 }
 
 /**
@@ -168,6 +203,6 @@ export function cleanSource(x: unknown): SourceRef | null {
   const o = x as { path?: unknown; name?: unknown; systems?: unknown };
   if (typeof o.path !== 'string' || !o.path) return null;
   const name = typeof o.name === 'string' && o.name ? o.name : o.path.split(/[\\/]/).pop()!;
-  const systems = Array.isArray(o.systems) ? (o.systems.filter((r) => Array.isArray(r) && r.length === 5 && r.every((v) => typeof v === 'number')) as SourceRef['systems']) : [];
+  const systems = Array.isArray(o.systems) ? (o.systems.filter(isSystem) as SourceRef['systems']) : [];
   return { path: o.path, name, systems };
 }

@@ -1,4 +1,6 @@
 import { model, Settings } from '@coderline/alphatab';
+import type { SourceSystem } from '../ui/source-view';
+import type { ReviewMeta } from './review-state';
 
 // 이 프로그램 전용 파일(.bscore): alphaTab 악보 모델을 그대로 JSON으로 저장한다.
 // Guitar Pro(.gp)는 조표를 곡 전체에 하나만 두는 등 형식 제약이 있어서, 편집 결과를 빠짐없이 남기려면 이 형식으로 저장한다.
@@ -25,9 +27,11 @@ const reviver = (_k: string, v: unknown) =>
 /** 악보와 함께 저장하는 덧붙임 정보 (없어도 되는 것들) */
 export interface NativeMeta {
   /** 인식한 원본 파일과 단 위치: 다시 열어도 원본 보기를 쓸 수 있게 */
-  source?: { path: string; name: string; systems: [number, number, number, number, number][] };
+  source?: { path: string; name: string; systems: SourceSystem[] };
   /** 트랙마다 따로 정한 원본 (밴드 총보처럼 악기마다 PDF가 다를 때). 키는 트랙 번호 */
-  sources?: Record<string, { path: string; name: string; systems: [number, number, number, number, number][] }>;
+  sources?: Record<string, { path: string; name: string; systems: SourceSystem[] }>;
+  /** 검토 모드에서 확인한 마디와 인식기가 남긴 의심 증거 */
+  review?: ReviewMeta;
 }
 
 export function saveNative(score: model.Score, meta?: NativeMeta): Uint8Array {

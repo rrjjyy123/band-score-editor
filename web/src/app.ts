@@ -1,5 +1,6 @@
+import { FROM_AUX, SoundLoader, programsOf, soundGain } from './score/soundbank';
 import { AlphaTabApi, exporter, importer, LayoutMode, midi, model, PlayerMode, Settings, synth, SystemsLayoutMode } from '@coderline/alphatab';
-import { autosaveClear, autosaveRead, autosaveWrite, Cancelled, cancelRecognize, fromDropped, getHost, isDesktop, isScan, mcpReply, mcpWait, openFile, openFiles, openPath, pageImage, pageImages, recentFiles, recognize, saveFile, saveTo, tellDirty, type McpRequest, type McpResult, type OpenedFile } from './bridge';
+import { autosaveClear, autosaveRead, autosaveWrite, Cancelled, cancelRecognize, dropJoined, fromDropped, getHost, isDesktop, isScan, joinScans, mcpReply, mcpWait, openFile, openFiles, openPath, pageImage, pageImages, recentFiles, recognize, saveBeside, saveFile, saveTo, tellDirty, type McpRequest, type McpResult, type OpenedFile } from './bridge';
 import { barHeader, FORMAT_HELP, parseBarLines, readBars, writeBar } from './score/textbar';
 import { cursorOf, ScoreDoc, type Cursor } from './score/doc';
 import * as ed from './score/edit';
@@ -11,12 +12,19 @@ import { createDemo, createTemplate, keyName, type TemplateOptions } from './sco
 import { canvasToPng, renderImagePages } from './ui/image-export';
 import { exportMusicXml, fixMusicXmlCredits, restoreJumpWords, restoreSlashChords } from './score/musicxml';
 import { isNative, loadNative, loadNativeMeta, NATIVE_EXT, saveNative } from './score/native';
-import { dropEstimateMarks, isRecognizedXml, loadRecognized } from './score/omrfix';
+import { dropEstimateMarks, isRecognizedXml, loadRecognized, recognitionHints } from './score/omrfix';
+import { findSuspects, type Suspect } from './score/review';
+import { ReviewState, type Hint } from './score/review-state';
 import * as acc from './score/accomp';
+import { renderAudio } from './score/audio-export';
 import { parsePitchName, pitchForLetter, pitchName, transposeKey } from './theory/pitch';
 import { choose, esc, info, progress, showDialog, toast } from './ui/dialog';
 import { formDialog } from './ui/form-view';
-import { cleanSource, mapSystems, SourceView, type SourceRef } from './ui/source-view';
+import { fillIcons, icon } from './ui/icons';
+import { Practice } from './ui/practice';
+import { ordered, ReviewPanel, type Crop } from './ui/review-panel';
+import { guessRole, scanDialog } from './ui/scan-dialog';
+import { barSpan, cleanSource, mapSystems, SourceView, type SourceRef } from './ui/source-view';
 import { pickChord } from './ui/chord-picker';
 import { InkPad, trainDialog } from './ui/ink-pad';
 import { recognize as recognizeInk, type Pt, type Stroke } from './ink/recognize';
@@ -64,6 +72,8 @@ export class App {
     revision?: number;
     /** parts와 같은 순서: 인식한 파트 원본 파일과 그 파일 기준 단 위치 (없으면 null) */
     sources?: (SourceRef | null)[];
+    /** parts와 같은 순서: 인식기가 남긴 의심 증거 (track = 파일 안의 파트 순번) */
+    hints?: Hint[][];
   } | null = null;
   /** 이 악보를 인식한 원본 파일 (원본 보기) */
   private source: SourceRef | null = null;
@@ -72,10 +82,30 @@ export class App {
   /** 지금 원본 칸에 띄운 원본 */
   private shownSource: SourceRef | null = null;
   private sourceView = new SourceView($('source'), $('sourcePages'));
+  /** 확인한 마디와 인식기가 남긴 의심 증거 (.bscore에 함께 저장) */
+  private review = new ReviewState();
+  private reviewPanel = new ReviewPanel(
+    $('review'),
+    {
+      confirm: () => this.reviewConfirm(),
+      uncheck: () => this.reviewMark(this.cursor.track, this.cursor.bar, false),
+      go: (d) => this.reviewGo(d),
+      jump: (track, bar) => this.moveTo({ ...this.cursor, track, bar, staff: 0, voice: 0, beat: 0 }),
+      listen: () => this.playBarOnce(),
+      fit: () => void this.cmd('fit-bar'),
+      close: () => void this.toggleReview(false),
+      pickSource: () => void this.pickSource().then((src) => src && (this.reviewPanel.show(true), this.updateReview())),
+      crop: (track, bar) => this.sourceCrop(track, bar),
+    },
+    this.settings,
+  );
+
+  private practice!: Practice;
   /** 오선과 TAB의 펜 필기 */
   private ink!: InkPad;
 
   constructor() {
+    fillIcons();
     const s = this.settings;
     s.core.engine = 'svg';
     // 미리 묶인 의존성 경로에서는 자동 감지가 틀리므로 직접 지정 (exe에서도 같은 상대 경로)
@@ -93,7 +123,7 @@ export class App {
     // 악기 소리: FluidR3 Mono GM(MuseScore 3 기본 소리, MIT). 어쿠스틱 피아노 세 가지는 아래에서 sonivox로 채운다
     // 다른 웹앱에 끼워 쓸 때(band-ensemble)는 그쪽 재생 설정을 따른다 (태블릿에서 24MB 사운드폰트는 소리가 안 나거나 끊김)
     const hp = getHost()?.player;
-    s.player.soundFont = hp?.soundFont ?? new URL('./soundfont/FluidR3Mono_GM.sf3', document.baseURI).href;
+    s.player.soundFont = hp?.soundFont ?? null;
     s.player.scrollElement = $('viewport');
     s.player.enableCursor = true;
     s.player.enableAnimatedBeatCursor = hp?.enableAnimatedBeatCursor ?? true;
@@ -102,20 +132,23 @@ export class App {
     s.player.scrollOffsetY = -60;
 
     this.api = new AlphaTabApi($('score'), s);
-    // FluidR3의 어쿠스틱 피아노(0·1·3번)는 alphaTab에서 거의 소리가 안 나서 사운드폰트 파일에서 빼 두었다(bank 98).
-    // 그 세 악기는 sonivox를 뒤에 덧붙여 채운다(악기를 찾을 때 앞 파일에 없으면 뒤 파일에서 찾음)
-    let pianoAdded = !!hp?.soundFont;
-    this.api.soundFontLoaded.on(() => {
-      if (pianoAdded) return;
-      pianoAdded = true;
-      this.api.loadSoundFont(new URL('./soundfont/sonivox.sf3', document.baseURI).href, true);
-    });
+    if (!hp?.soundFont) {
+      const file = (name: string) => new URL(`./soundfont/${name}`, document.baseURI).href;
+      // FluidR3의 어쿠스틱 피아노(0·1·3번)는 alphaTab에서 거의 소리가 안 나서 사운드폰트 파일에서 빼 두었다(bank 98).
+      // 그 세 악기와 소리가 비는 두 악기(23·96번)는 sonivox를 뒤에 덧붙여 채운다(겹치는 악기는 뒤 파일이 이기므로 그 악기들만 남기고 치운다)
+      this.sound = new SoundLoader(
+        [{ url: file('FluidR3Mono_GM.sf3') }, { url: file('sonivox.sf3'), only: FROM_AUX }],
+        (data, append) => this.api.loadSoundFont(data, append),
+        (state, error) => this.soundState(state, error),
+      );
+    }
     this.doc = this.newDoc(createDemo(s), '예제 리프.bscore');
     this.doc.dirty = false;
     this.buildMenu();
     this.buildPalette();
     this.buildPlayer();
     this.sourceView.onPick = (bar) => this.moveTo({ ...this.cursor, bar, beat: 0 });
+    this.reviewPanel.score = () => this.doc.score;
     this.setupTracksSplit();
     $('sourceClose').onclick = () => this.toggleSource(false);
     $('sourcePick').onclick = async () => {
@@ -138,6 +171,7 @@ export class App {
       if (this.keptView) $('viewport').scrollTop = this.keptView.top;
       this.drawCursor();
       this.drawSelection();
+      this.drawPracticeRange();
       if (this.pendingEdit) {
         const next = this.pendingEdit;
         this.pendingEdit = null;
@@ -205,17 +239,36 @@ export class App {
     delay.value = String(this.ink.delay);
     delay.onchange = () => this.ink.setDelay(Number(delay.value));
     this.api.playerReady.on(() => this.applyMixer());
+    this.practice = new Practice($('practice'), this.api, {
+      score: () => this.doc.score,
+      selection: () => this.sel ?? { from: this.cursor.bar, to: this.cursor.bar },
+      setSpeed: (p) => ((this.api.playbackSpeed = p / 100), this.updateBpm()),
+      applyMixer: () => (this.applyMixer(), this.buildTracks()),
+      showRange: () => this.drawPracticeRange(),
+      saveAudio: () => void this.audioDialog().catch((e) => this.fail(e)),
+    });
     // 악보를 다시 그릴 때마다 재생 데이터를 새로 만들므로, 그때마다 음소거·혼자 듣기·음량과 재생 위치를 다시 맞춘다
     // (midiLoaded는 구독할 때 alphaTab 1.8.4의 무한 재귀 버그가 나서 쓰지 않는다. midiLoad는 재생 데이터를 넘기기 직전에 오므로
     //  한 박자 미룬다: 신디사이저 명령은 보낸 순서대로 처리된다)
     this.api.midiLoad.on((file) => {
       this.unbakeVolumes(file);
+      this.sound?.need(programsOf(file));
       setTimeout(() => {
         this.applyMixer();
+        if (this.practice.range) return this.practice.applyRange();
         if (this.keptView && this.keptView.tick > 0 && this.api.playerState !== synth.PlayerState.Playing) this.api.tickPosition = this.keptView.tick;
       });
     });
+    this.api.playerPositionChanged.on((e) => {
+      if (e.isSeek || this.flowing || this.api.playerState !== synth.PlayerState.Playing) return;
+      this.flowing = true;
+      const stop = this.pendingStop;
+      this.pendingStop = null;
+      stop?.();
+    });
     this.api.playerStateChanged.on((e) => {
+      this.flowing = false;
+      if (e.state !== synth.PlayerState.Playing) this.pendingStop = null;
       this.updatePlayButton(e.state === synth.PlayerState.Playing);
       // 정지(처음으로)는 멈춤과 달리 이어서 재생하지 않는다 (정지 직후엔 재생 위치가 아직 옛 값일 수 있음)
       if (e.stopped) this.playFrom = '';
@@ -236,6 +289,8 @@ export class App {
       if (this.doc.dirty) e.preventDefault();
     });
     this.render();
+    if (!getHost()) void this.showHome(true);
+    else $('reviewBtn').hidden = true;
     // exe에 파일을 넘겨 실행했으면 그 파일을 연다 (그 전에 갑자기 꺼져 남은 자동 저장이 있으면 복구를 묻는다)
     window.addEventListener('pywebviewready', () => (this.openStartupFile(), this.mcpLoop()));
     if (isDesktop()) (this.openStartupFile(), this.mcpLoop());
@@ -245,10 +300,48 @@ export class App {
     setInterval(() => this.autosave(), 60_000);
   }
 
+  // ---------- 시작 화면 ----------
+
+  private get homeOpen() {
+    return !$('home').hidden;
+  }
+
+  private async showHome(on: boolean) {
+    $('home').hidden = !on;
+    document.body.classList.toggle('at-home', on);
+    if (!on) return;
+    this.api.pause();
+    const list = await recentFiles();
+    const box = $('homeRecent');
+    box.innerHTML = list.length
+      ? list
+          .map((f, i) => {
+            const ext = f.name.split('.').pop()!.toLowerCase();
+            const folder = f.path.split(/[\\/]/).slice(-3, -1).join(' › ');
+            return `<button data-recent="${i}" title="${esc(f.path)}">${icon(isScan(f.name) ? 'scan' : 'file')}<span><b>${esc(f.name.replace(/\.[^.]+$/, ''))}</b><small>${esc(folder)}</small></span><em>${esc(ext)}</em></button>`;
+          })
+          .join('')
+      : '<p class="empty">아직 연 파일이 없습니다.<br>파일을 이 창에 끌어다 놓아도 열립니다.</p>';
+    box.querySelectorAll<HTMLButtonElement>('[data-recent]').forEach((b) => (b.onclick = () => void this.openRecent(list[Number(b.dataset.recent)].path)));
+  }
+
+  private async openRecent(path: string) {
+    try {
+      if (!(await this.confirmDiscard())) return;
+      const f = await openPath(path);
+      if (f) await this.openFileObj(f);
+      else toast('파일을 찾을 수 없습니다. 옮기거나 지웠을 수 있습니다.');
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   private startupChecked = false;
   private async openStartupFile() {
     if (this.startupChecked || !isDesktop()) return;
     this.startupChecked = true;
+    // 화면 틀이 먼저 뜬 뒤에 최근 파일을 읽을 수 있게 되므로 시작 화면을 다시 채운다
+    if (this.homeOpen) void this.showHome(true);
     if (await this.offerRecovery()) return;
     const f = await window.pywebview!.api.startup_file();
     if (!f) return;
@@ -290,12 +383,22 @@ export class App {
     dropEstimateMarks(restored);
     this.loadScore(restored, saved.name);
     this.doc.dirty = true;
-    this.setSource(cleanSource(loadNativeMeta(saved.data).source), false);
-    this.setTrackSources(loadNativeMeta(saved.data).sources);
+    this.restoreMeta(saved.data);
     // 새 문서를 열면 자동 저장을 지우므로 바로 다시 남긴다
     await this.autosave();
     toast('되살렸습니다. 저장(Ctrl+S)해서 파일로 남기세요.', 5000);
     return true;
+  }
+
+  /** .bscore에 함께 저장된 것(원본 연결, 확인 표시·의심 증거)을 되살린다. 악보를 띄운 뒤에 부르므로 이미 센 의심 마디는 다시 센다 */
+  private restoreMeta(data: Uint8Array) {
+    const m = loadNativeMeta(data);
+    this.setSource(cleanSource(m.source), false);
+    this.setTrackSources(m.sources);
+    this.review = ReviewState.from(this.doc.score, m.review);
+    this.suspectCache = null;
+    this.updateStatus();
+    this.updateReview();
   }
 
   /** 파일 내용으로 악보 열기. 인식 결과(MusicXML)면 빈 트랙을 정리한다 */
@@ -305,8 +408,7 @@ export class App {
       const marks = dropEstimateMarks(native);
       this.loadScore(native, name);
       this.doc.dirty = false;
-      this.setSource(cleanSource(loadNativeMeta(data).source), false);
-      this.setTrackSources(loadNativeMeta(data).sources);
+      this.restoreMeta(data);
       toast(
         `${name} 열기 완료 (트랙 ${native.tracks.length}개, ${native.masterBars.length}마디)` +
           (marks.length ? ` · '리듬 추정' 표시를 지웠습니다(${marks.slice(0, 8).map((i) => i + 1).join('·')}${marks.length > 8 ? '…' : ''}마디, 리듬을 원본과 대조해 보세요)` : ''),
@@ -340,10 +442,20 @@ export class App {
     this.loadScore(tr.cloneScore(plain, this.settings), fileName);
     const report: string[] = [];
     const tidy = loadRecognized(data, this.settings, report);
+    // 정리하면서 빈 트랙을 지우므로, 파일의 몇 번째 파트가 어느 트랙이 됐는지 기억해 둔다
+    const before = [...tidy.tracks];
     tr.tidyRecognized(tidy, { report });
+    const parts = before.map((t) => tidy.tracks.indexOf(t));
+    const hints = recognitionHints(data, plain, tidy, parts);
     const score = tr.cloneScore(tidy, this.settings);
     tr.layoutFromLineBreaks(score);
     this.doc.replace('인식 자동 정리', score);
+    this.review = new ReviewState();
+    this.review.sync(this.doc.score);
+    this.review.setHints(hints);
+    this.review.setParts(parts);
+    this.suspectCache = null;
+    this.updateStatus();
     return { score: this.doc.score, report };
   }
 
@@ -385,6 +497,9 @@ export class App {
     this.freshDoc = true;
     this.docPath = null;
     this.sel = null;
+    this.review = new ReviewState();
+    this.suspectCache = null;
+    this.practice?.reset();
     this.trackSources.clear();
     this.setSource(null, false);
     return doc;
@@ -420,6 +535,7 @@ export class App {
     getHost()?.opened?.(name);
     score = this.normalize(score);
     this.applyLayoutMode();
+    void this.showHome(false);
     this.newDoc(score, name);
     this.render();
     autosaveClear();
@@ -501,10 +617,13 @@ export class App {
     score.stylesheet.hideDynamics = !tr.hasDynamics(score);
     const shownTracks = [...this.visible].sort((a, b) => a - b);
     this.api.renderScore(this.withBorrowedLyrics(score, shownTracks), shownTracks);
+    // 확인한 마디가 있으면 고칠 때마다 따라간다 (마디를 넣고 지워 번호가 밀려도)
+    if (this.review.active || this.trackSources.size) this.syncReview();
     this.buildTracks();
     this.updateStatus();
     this.updatePalette();
     this.updateMenuState();
+    this.updateReview();
   }
 
   /**
@@ -549,7 +668,7 @@ export class App {
     // 이제 안 쓰는 채널에 '혼자 듣기'가 남아, 단추는 모두 꺼져 있는데 전체가 무음이 된다 → 먼저 모두 지우고 지금 악보대로 다시 건다
     (this.api.player as unknown as { resetChannelStates?: () => void } | null)?.resetChannelStates?.();
     for (const t of score.tracks) {
-      this.api.changeTrackVolume([t], t.playbackInfo.volume / 16);
+      this.api.changeTrackVolume([t], (t.playbackInfo.volume / 16) * soundGain(t) * (this.practice?.gain(t.index) ?? 1));
       this.api.changeTrackMute([t], t.playbackInfo.isMute);
       this.api.changeTrackSolo([t], t.playbackInfo.isSolo);
     }
@@ -583,7 +702,7 @@ export class App {
     const apply = (relayout: boolean) => {
       ws.style.setProperty('--tracks-w', state.folded ? '0px' : `${state.w}px`);
       ws.classList.toggle('tracks-folded', state.folded);
-      fold.textContent = state.folded ? '▶' : '◀';
+      fold.innerHTML = icon(state.folded ? 'right' : 'left');
       fold.title = state.folded ? '파트 창 펴기' : '파트 창 접기';
       try {
         localStorage.setItem(KEY, JSON.stringify(state));
@@ -658,6 +777,7 @@ export class App {
     this.drawCursor();
     this.updateStatus();
     this.updatePalette();
+    this.updateReview();
   }
 
   private moveBeat(delta: number) {
@@ -770,6 +890,68 @@ export class App {
       }
   }
 
+  /** 연습 구간의 처음과 끝을 악보에 표시한다 (보이는 모든 줄에) */
+  private drawPracticeRange() {
+    document.querySelectorAll('.practice-range').forEach((e) => e.remove());
+    const r = this.practice.range;
+    const systems = this.api.boundsLookup?.staffSystems;
+    if (!r || !systems) return;
+    const wrap = $('cursor').parentElement!;
+    for (const sys of systems) {
+      const bars = sys.bars.filter((b) => b.index >= r.from && b.index <= r.to);
+      if (!bars.length) continue;
+      const a = bars[0].visualBounds;
+      const z = bars[bars.length - 1].visualBounds;
+      const d = document.createElement('div');
+      d.className = `practice-range${bars[0].index === r.from ? ' first' : ''}${bars[bars.length - 1].index === r.to ? ' last' : ''}`;
+      Object.assign(d.style, { left: `${a.x}px`, top: `${a.y - 10}px`, width: `${z.x + z.w - a.x}px`, height: `${a.h + 20}px` });
+      wrap.appendChild(d);
+    }
+  }
+
+  /** 반주 음원(WAV) 저장: 트랙·빠르기를 골라 */
+  private async audioDialog() {
+    const score = this.doc.score;
+    const p = this.practice;
+    const speed = Math.round(this.api.playbackSpeed * 100);
+    const r = await showDialog(
+      '반주 음원 저장',
+      `<div class="field"><span>소리를 넣을 트랙 (연습할 파트는 빼세요)</span>${score.tracks
+        .map((t) => `<label class="check"><input type="checkbox" name="t" value="${t.index}" ${t.playbackInfo.isMute || p.gain(t.index) === 0 ? '' : 'checked'}> ${esc(t.name)}</label>`)
+        .join('')}</div>
+      <label class="field"><span>빠르기 (%, 악보는 ♩=${score.tempo})</span><input name="speed" type="number" min="25" max="200" step="5" value="${speed}"></label>
+      ${p.range ? `<label class="check"><input type="checkbox" name="range" checked> 연습 구간만 (${p.range.from + 1}~${p.range.to + 1}마디)</label>` : ''}
+      <label class="check"><input type="checkbox" name="count" checked> 시작 전에 한 마디 세기</label>
+      <label class="check"><input type="checkbox" name="metro"> 메트로놈 소리 넣기</label>
+      <p class="note">WAV 파일로 저장합니다. 1분에 약 10MB입니다.</p>`,
+      '저장',
+    );
+    if (!r) return;
+    const tracks = r.getAll('t').map(Number);
+    if (!tracks.length) return toast('소리를 넣을 트랙을 하나 이상 고르세요.');
+    const pct = Math.min(200, Math.max(25, Number(r.get('speed')) || 100));
+    let cancelled = false;
+    const bar = progress('음원 만드는 중', () => (cancelled = true));
+    let wav: Uint8Array | null;
+    try {
+      this.api.pause();
+      wav = await renderAudio(
+        this.api,
+        score,
+        this.settings,
+        { tracks, speed: pct / 100, metronome: !!r.get('metro'), countIn: !!r.get('count'), range: (r.get('range') && p.ticks()) || undefined },
+        (v) => (bar.update(`${Math.round(v)}%`, v), !cancelled),
+      );
+    } finally {
+      bar.close();
+    }
+    if (!wav) return toast('음원 만들기를 취소했습니다.');
+    const out = score.tracks.filter((t) => !tracks.includes(t.index)).map((t) => t.name);
+    const label = out.length ? ` (${out.length <= 2 ? out.join('·') + ' 빼고' : tracks.map((i) => score.tracks[i].name).join('·')}${pct !== 100 ? ` ${pct}%` : ''})` : pct !== 100 ? ` (${pct}%)` : '';
+    const where = await saveFile(this.doc.fileName.replace(/\.[^.]+$/, '') + label.replace(/[\\/:*?"<>|]/g, '') + '.wav', wav, 'wav');
+    if (where) toast('반주 음원을 저장했습니다: ' + where, 4000);
+  }
+
   private drawBarWarnings() {
     document.querySelectorAll('.bar-warn').forEach((e) => e.remove());
     const lookup = this.api.boundsLookup;
@@ -781,18 +963,203 @@ export class App {
       if (!track) continue;
       for (const staff of track.staves)
         for (const bar of staff.bars) {
-          if (ed.barFill(bar) === 0) continue;
+          const mark = this.barMark(ti, bar);
+          if (!mark) continue;
           const first = bar.voices[0]?.beats[0];
           const bb = first && lookup.findBeats(first);
           if (!bb || !bb.length) continue;
           const v = bb[bb.length - 1].barBounds.visualBounds;
           const d = document.createElement('div');
-          d.className = 'bar-warn';
-          d.title = ed.barFill(bar) < 0 ? '박자가 모자란 마디' : '박자가 넘치는 마디';
+          d.className = `bar-warn ${mark}`;
           Object.assign(d.style, { left: `${v.x}px`, top: `${v.y + v.h + 2}px`, width: `${v.w}px` });
           wrap.appendChild(d);
         }
     }
+  }
+
+  /** 마디 아래에 그을 줄: 박자가 안 맞으면 빨강, 검토 중이면 의심 마디는 노랑·확인한 마디는 초록 */
+  private barMark(track: number, bar: model.Bar): 'fill' | 'suspect' | 'checked' | null {
+    if (this.reviewPanel.visible && this.review.isChecked(track, bar.index)) return 'checked';
+    if (ed.barFill(bar) !== 0) return 'fill';
+    return this.reviewPanel.visible && this.suspects().some((s) => s.track === track && s.bar === bar.index) ? 'suspect' : null;
+  }
+
+  // ---------- 검토 모드 ----------
+
+  /** 확인 표시와 트랙별 원본을 지금 악보의 트랙·마디 자리로 옮긴다 (트랙 순서를 바꾸거나 지워도 제 원본을 따라가게) */
+  private syncReview() {
+    const map = this.review.sync(this.doc.score);
+    // 처음 맞춰 보는 것(전에 기억한 트랙이 없음)이면 옮길 것이 없다
+    if (!this.trackSources.size || map.every((o) => o < 0) || map.every((o, i) => o === i)) return;
+    this.trackSources = new Map(map.flatMap((o, i) => (this.trackSources.has(o) ? [[i, this.trackSources.get(o)!] as [number, SourceRef]] : [])));
+  }
+
+  private suspectCache: { doc: ScoreDoc; revision: number; list: Suspect[] } | null = null;
+  /** 의심 마디 (트랙·마디 순서). 악보가 바뀌었을 때만 다시 찾는다 */
+  private suspects(): Suspect[] {
+    const c = this.suspectCache;
+    if (c && c.doc === this.doc && c.revision === this.doc.revision) return c.list;
+    this.syncReview();
+    const list = findSuspects(this.doc.score, this.review.hints());
+    this.suspectCache = { doc: this.doc, revision: this.doc.revision, list };
+    return list;
+  }
+
+  private suspectsLeft(): Suspect[] {
+    return this.suspects().filter((s) => !this.review.isChecked(s.track, s.bar));
+  }
+
+  private updateReview() {
+    if (!this.reviewPanel.visible) return;
+    const { track, bar } = this.cursor;
+    this.reviewPanel.update({
+      track,
+      bar,
+      trackName: this.doc.score.tracks[track].name,
+      trackNames: this.doc.score.tracks.map((t) => t.name),
+      suspects: this.suspects(),
+      isChecked: (t, b) => this.review.isChecked(t, b),
+      isStale: (t, b) => this.review.isStale(t, b),
+      checkedCount: this.review.countChecked(),
+      canFit: ed.problemBars(this.doc.score, track).includes(bar),
+    });
+  }
+
+  private async toggleReview(on: boolean) {
+    // 원본 조각을 검토 칸에서 보여 주므로 원본 칸은 닫는다
+    if (on && this.sourceView.visible) this.sourceView.show(false), $('sourceBtn').classList.remove('on');
+    this.reviewPanel.show(on);
+    document.querySelector('.workspace')!.classList.toggle('with-review', on);
+    $('reviewBtn').classList.toggle('on', on);
+    if (on) {
+      const left = this.suspectsLeft();
+      const here = left.some((s) => s.track === this.cursor.track && s.bar === this.cursor.bar);
+      const first = ordered(left, this.reviewPanel.order)[0];
+      if (!here && first) this.cursor = this.doc.clampCursor({ ...this.cursor, track: first.track, bar: first.bar, staff: 0, voice: 0, beat: 0 });
+    }
+    this.render();
+  }
+
+  /** 지금 마디를 확인하고 다음 의심 마디로 */
+  private reviewConfirm() {
+    const { track, bar } = this.cursor;
+    // 확인하면 목록에서 빠지므로 다음 자리를 먼저 정한다
+    const next = this.nextSuspect(1);
+    this.reviewMark(track, bar, true);
+    if (next) this.moveTo({ ...this.cursor, track: next.track, bar: next.bar, staff: 0, voice: 0, beat: 0 });
+    else if (!this.suspectsLeft().length) toast('의심 마디를 모두 확인했습니다. 저장(Ctrl+S)하면 확인한 표시도 남습니다.', 4000);
+  }
+
+  private reviewMark(track: number, bar: number, on: boolean) {
+    this.syncReview();
+    this.review.check(track, bar, on);
+    // 확인 표시도 .bscore에 저장된다
+    this.doc.dirty = true;
+    $('fileName').textContent = '● ' + this.doc.fileName;
+    this.drawBarWarnings();
+    this.updateStatus();
+    this.updateReview();
+  }
+
+  /** 목록 순서로 지금 마디 다음(앞)의 의심 마디. 끝이면 처음으로 돌아간다 */
+  private nextSuspect(dir: 1 | -1): Suspect | null {
+    const { track, bar } = this.cursor;
+    const list = ordered(this.suspects(), this.reviewPanel.order);
+    const open = (s: Suspect) => !this.review.isChecked(s.track, s.bar) && !(s.track === track && s.bar === bar);
+    let at = list.findIndex((s) => s.track === track && s.bar === bar);
+    // 목록에 없는 마디(방금 고쳐서 빠졌거나 커서를 옮긴 곳)면 악보 순서로 바로 뒤(앞)부터
+    if (at < 0) {
+      const after = (s: Suspect) => s.track > track || (s.track === track && s.bar > bar);
+      const k = this.reviewPanel.order === 'score' ? list.findIndex(after) : 0;
+      at = (k < 0 ? list.length : k) - (dir > 0 ? 1 : 0);
+    }
+    for (let i = 1; i <= list.length; i++) {
+      const s = list[(((at + dir * i) % list.length) + list.length) % list.length];
+      if (open(s)) return s;
+    }
+    return null;
+  }
+
+  private reviewGo(dir: 1 | -1) {
+    const s = this.nextSuspect(dir);
+    if (s) return this.moveTo({ ...this.cursor, track: s.track, bar: s.bar, staff: 0, voice: 0, beat: 0 });
+    toast('다른 의심 마디가 없습니다.');
+  }
+
+  /** 단에서 이 트랙(파트)의 세로 자리. 어느 파트인지 모르면(밴드 총보) 같은 파일에서 온 트랙들의 차례로 짐작하고, 안 되면 단 전체 */
+  private staffSpan(track: number, src: SourceRef, i: number): [number, number] {
+    const spans = src.systems[i][6];
+    const known = this.review.part(track);
+    if (spans && known !== undefined && spans[known]) return spans[known];
+    if (spans && known === undefined) {
+      const ks = Object.keys(spans).sort((a, b) => spans[a][0] - spans[b][0]);
+      const same = this.doc.score.tracks.filter((t) => this.sourceFor(t.index)?.path === src.path).map((t) => t.index);
+      // 파트 악보는 맨 위에 보컬 줄이 같이 실리는 일이 많아 아래에서부터 짝짓는다
+      const k = ks[ks.length - same.length + same.indexOf(track)];
+      if (k !== undefined) return spans[k];
+    }
+    return this.sourceView.spanOf(i, src.systems);
+  }
+
+  private cropCache = new Map<string, Promise<string>>();
+  /** 원본에서 이 마디가 있는 단을 잘라 온다 (마디의 가로 자리와 함께) */
+  private async sourceCrop(track: number, bar: number): Promise<Crop | 'unknown' | null> {
+    const src = this.sourceFor(track);
+    if (!src || !isDesktop()) return null;
+    const i = src.systems.findIndex((s) => bar >= s[3] && bar < s[3] + s[4]);
+    if (i < 0) return 'unknown';
+    const sys = src.systems[i];
+    const [y0, y1] = this.staffSpan(track, src, i);
+    const key = `${src.path}/${sys[0]}/${y0}/${y1}`;
+    let img = this.cropCache.get(key);
+    if (!img) {
+      img = pageImage(src.path, sys[0], Math.max(0, y0 - 0.024), Math.min(1, y1 + 0.024)).then((r) => `data:${r.mime};base64,${r.data}`);
+      // 못 읽었으면 다음에 다시 해 보게 기억하지 않는다
+      img.catch(() => this.cropCache.delete(key));
+      if (this.cropCache.size > 40) this.cropCache.delete(this.cropCache.keys().next().value!);
+      this.cropCache.set(key, img);
+    }
+    const [x0, x1] = barSpan(sys, bar);
+    return { src: await img, x0, x1, exact: !!sys[5] };
+  }
+
+  /** 마디 하나 듣기가 끝나지 않았는데 다른 재생을 시작하면 소리 설정부터 되돌린다 */
+  private endBarOnce: (() => void) | null = null;
+
+  /** 커서 마디 하나를 그 트랙 소리로만 한 번 들려준다. 끝나면 소리 설정과 재생 구간을 되돌린다 */
+  private playBarOnce() {
+    if (this.sound && !this.sound.ready) return void (this.playWhenReady = () => this.playBarOnce());
+    this.endBarOnce?.();
+    const live = this.api.score;
+    const { track, bar } = this.cursor;
+    const cache = this.api.tickCache;
+    const mb = live?.masterBars[bar];
+    if (!live || !mb || !cache) return toast('소리를 아직 불러오는 중입니다.');
+    const start = cache.getMasterBarStart(mb);
+    const beforeRange = this.api.playbackRange;
+    const beforeLoop = this.api.isLooping;
+    if (this.api.playerState === synth.PlayerState.Playing) this.api.pause();
+    this.api.isLooping = false;
+    this.api.playbackRange = { startTick: start, endTick: start + mb.calculateDuration() };
+    for (const t of live.tracks) this.api.changeTrackSolo([t], t.index === track), this.api.changeTrackMute([t], false);
+    this.api.tickPosition = start;
+    // 구독하면 지금 상태(멈춤)를 바로 한 번 알려 주므로, 재생이 시작된 뒤의 멈춤만 끝난 것으로 본다
+    let started = false;
+    let off = () => {};
+    this.endBarOnce = () => {
+      this.endBarOnce = null;
+      off();
+      if (this.api.playerState === synth.PlayerState.Playing) this.whenFlowing(() => this.api.pause());
+      this.api.isLooping = beforeLoop;
+      this.api.playbackRange = beforeRange;
+      this.playFrom = '';
+      this.applyMixer();
+    };
+    off = this.api.playerStateChanged.on((e) => {
+      if (e.state === synth.PlayerState.Playing) started = true;
+      else if (started) this.endBarOnce?.();
+    });
+    this.api.play();
   }
 
   // ---------- 키보드 ----------
@@ -800,10 +1167,12 @@ export class App {
   private onKey(e: KeyboardEvent) {
     const target = e.target as HTMLElement;
     if ((document.getElementById('dialog') as HTMLDialogElement).open) return;
-    if (target.matches('input, select, textarea')) return;
+    if (target.matches('input:not([type=checkbox]):not([type=range]), select, textarea')) return;
     const k = e.key;
     const ctrl = e.ctrlKey || e.metaKey;
     const handled = () => e.preventDefault();
+    // 시작 화면에서는 뒤에 가려진 악보를 건드리지 않는다
+    if (this.homeOpen && !(ctrl && /^[no]$/i.test(k))) return k === 'Escape' ? void this.showHome(false) : undefined;
     if (k === 'Enter' && !ctrl && target.id !== 'inkConvert' && this.ink.enabled && this.ink.convertPending()) return handled();
 
     if (ctrl && (k.toLowerCase() === 'y' || (e.shiftKey && k.toLowerCase() === 'z'))) return handled(), this.cmd('redo');
@@ -813,7 +1182,9 @@ export class App {
     if (ctrl && k.toLowerCase() === 'n') return handled(), this.cmd('new');
     if (ctrl && k.toLowerCase() === 'p') return handled(), this.cmd('print');
     if ((k === ' ' || k === 'Enter' || k === 'Tab') && target.closest('#palette')) return;
-    if (k === ' ') return handled(), this.playPause();
+    if (k === ' ') return handled(), e.shiftKey ? this.playBarOnce() : this.playPause();
+    if (k === 'F7') return handled(), this.cmd('review');
+    if (k === 'Enter' && this.reviewPanel.visible && !target.matches('button')) return handled(), this.reviewConfirm();
     if (k === 'F6') return handled(), this.cmd('source');
     if (k === 'F8') return handled(), this.cmd(e.shiftKey ? 'prev-problem' : 'next-problem');
     if (k === 'F9') return handled(), this.cmd('fit-bar');
@@ -822,8 +1193,7 @@ export class App {
       if (this.scoreTool !== 'select') return handled(), this.setScoreTool('select');
       if (this.ink.enabled) return handled(), this.ink.setEnabled(false);
       if (this.sel) return this.setSelection(null);
-      this.playFrom = '';
-      return this.api.stop();
+      return this.rewind();
     }
     if (ctrl && (k === ']' || k === '[')) return handled(), this.cmd(k === ']' ? 'bar-wider' : 'bar-narrower');
     if (ctrl && k.toLowerCase() === 'c') return handled(), this.cmd('copy');
@@ -1398,12 +1768,9 @@ export class App {
     box.innerHTML = list.map((f, i) => `<button data-recent="${i}" title="${esc(f.path)}">${esc(f.name)}</button>`).join('');
     box.querySelectorAll<HTMLButtonElement>('[data-recent]').forEach(
       (b) =>
-        (b.onclick = async () => {
+        (b.onclick = () => {
           this.closeMenus();
-          if (!(await this.confirmDiscard())) return;
-          const f = await openPath(list[Number(b.dataset.recent)].path);
-          if (f) await this.openFileObj(f);
-          else toast('파일을 찾을 수 없습니다. 옮기거나 지웠을 수 있습니다.');
+          void this.openRecent(list[Number(b.dataset.recent)].path);
         }),
     );
   }
@@ -1681,6 +2048,17 @@ export class App {
           return await trainDialog();
         case 'new':
           return await this.newScore();
+        case 'home':
+          return getHost() ? undefined : await this.showHome(!this.homeOpen);
+        case 'demo':
+          if (!(await this.confirmDiscard())) return;
+          this.loadScore(createDemo(this.settings), '예제 리프.bscore');
+          this.doc.dirty = false;
+          return;
+        case 'open-scan': {
+          if (!(await this.confirmDiscard())) return;
+          return await this.openScans(await openFiles('pdf'));
+        }
         case 'open':
         case 'omr':
           return await this.open();
@@ -1736,10 +2114,12 @@ export class App {
         }
         case 'source':
           return await this.toggleSource(!this.sourceView.visible);
+        case 'review':
+          return await this.toggleReview(!this.reviewPanel.visible);
         case 'next-problem':
-          return this.gotoProblem(1);
+          return this.reviewPanel.visible ? this.reviewGo(1) : this.gotoProblem(1);
         case 'prev-problem':
-          return this.gotoProblem(-1);
+          return this.reviewPanel.visible ? this.reviewGo(-1) : this.gotoProblem(-1);
         case 'fit-bar': {
           const { from, to } = this.sel ?? { from: this.cursor.bar, to: this.cursor.bar };
           const t = this.cursor.track;
@@ -1912,20 +2292,108 @@ export class App {
       // 원본을 옆에 띄워 바로 대조할 수 있게
       if (result.source) await this.setSource({ path: result.source, name: f.name, systems: result.systems ?? [] }, true);
       const problems = this.problemCount();
+      const suspects = this.suspectsLeft().length;
       // AI 도구가 연 것은 완료 창을 띄우지 않는다 (창을 닫을 때까지 도구가 기다리게 되므로)
-      if (quiet) return toast(`인식 완료: 트랙 ${score.tracks.length}개, ${score.masterBars.length}마디${problems ? `, 박자 안 맞는 마디 ${problems}개` : ''}`, 5000);
-      await info(
+      if (quiet) return toast(`인식 완료: 트랙 ${score.tracks.length}개, ${score.masterBars.length}마디, 의심 마디 ${suspects}개`, 5000);
+      const r = await choose(
         '인식 완료',
-        `<p>트랙 ${score.tracks.length}개, ${score.masterBars.length}마디를 인식했습니다.</p>
-        ${report.length ? `<p class="note"><b>자동으로 정리한 것</b> — 지나쳤다면 <b>실행 취소(Ctrl+Z) 한 번</b>으로 정리 전 인식 결과로 돌아갑니다.</p><ul class="note">${report.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
-        <p class="note">오른쪽에 <b>원본</b>을 나란히 띄웠습니다. 커서를 옮기면 원본의 같은 줄이 표시되니 비교하며 고치세요 (F6으로 켜고 끔).</p>
-        <p class="note">${problems ? `박자가 맞지 않는 마디가 <b>${problems}개</b> 있습니다(빨간 밑줄). <b>F8</b>로 차례로 찾아가고, <b>F9</b>로 자동 맞춤할 수 있습니다.` : '모든 마디의 박자가 맞습니다. 음 높이와 리듬은 원본과 한 번 대조해 보세요.'}</p>
-        <p class="note">TAB이 있는 기타·베이스 악보는 원본의 줄·프렛을 그대로 읽어 옵니다. TAB이 없는 악보는 트랙 ⋯ ▸ <b>악기 바꾸기</b>에서 기타·베이스로 바꾸면 TAB이 만들어집니다.</p>`,
+        `<div class="stats"><div><b>${score.tracks.length}</b><span>트랙</span></div><div><b>${score.masterBars.length}</b><span>마디</span></div>
+          <div class="${suspects ? 'warn' : 'ok'}"><b>${suspects}</b><span>의심 마디</span></div></div>
+        <p>${suspects ? `원본과 다를 것 같은 마디 <b>${suspects}개</b>를 골라 두었습니다${problems ? ` (박자가 안 맞는 마디 ${problems}개 포함)` : ''}. 원본 조각과 나란히 놓고 Enter로 하나씩 넘기며 확인하세요.` : '이상해 보이는 마디를 찾지 못했습니다. 음과 리듬은 한 번 들어 보며 원본과 대조하세요.'}</p>
+        ${report.length ? `<details class="note"><summary>자동으로 정리한 것 ${report.length}가지</summary><ul class="note">${report.map((x) => `<li>${esc(x)}</li>`).join('')}</ul><p>지나쳤다면 실행 취소(Ctrl+Z) 한 번으로 정리 전 인식 결과로 돌아갑니다.</p></details>` : ''}
+        <p class="note">TAB이 없는 악보는 트랙 메뉴의 <b>악기 바꾸기</b>에서 기타·베이스로 바꾸면 TAB이 만들어집니다.</p>`,
+        [
+          { value: 'source', label: '원본만 나란히 보기', primary: !suspects },
+          ...(suspects ? [{ value: 'review', label: '검토 시작', primary: true }] : []),
+        ],
       );
+      if (r === 'review') await this.toggleReview(true);
     } catch (e) {
       p.close();
       throw e;
     }
+  }
+
+  /** PDF·사진 읽기: 하나면 바로, 여러 개면 이어 읽기·따로 읽기·총보 중에 고른다 */
+  private async openScans(picked: OpenedFile[]) {
+    // 파일 창에서 '모든 파일'로 바꿔 악보 파일을 골랐을 때
+    if (picked.length === 1) return await this.openFileObj(picked[0]);
+    if (!picked.length) return;
+    if (!isDesktop()) return void (await info('PDF 인식', '<p>PDF·사진 인식은 exe 프로그램에서만 됩니다.</p>'));
+    const other = picked.find((f) => !isScan(f.name));
+    if (other) return void (await info('PDF·사진 악보 읽기', `<p><b>${esc(other.name)}</b>은(는) PDF·사진이 아닙니다. 여러 개를 고를 때는 PDF·사진만 골라 주세요.</p>`));
+    const r = await scanDialog(picked);
+    if (!r) return;
+    if (r.mode === 'band') return await this.bandDialog(r.files, true);
+    if (r.mode === 'each') return await this.recognizeEach(r.files);
+    const joined = await joinScans(r.files);
+    try {
+      await this.recognizeAndOpen(joined);
+    } catch (e) {
+      // 악보가 열렸으면 원본 보기가 이 PDF를 쓰므로 남긴다
+      if (this.source?.path !== joined.path) await dropJoined();
+      throw e;
+    }
+  }
+
+  /** 여러 악보를 차례로 읽어 원본 옆에 .bscore로 저장한다. 하나가 실패해도 나머지는 계속 읽는다 */
+  private async recognizeEach(files: OpenedFile[]) {
+    const rows: { name: string; path?: string; bars?: number; suspects?: number; note?: string }[] = [];
+    let cancelled = false;
+    const p = progress(`악보 ${files.length}개 인식 중`, () => {
+      cancelled = true;
+      cancelRecognize();
+    });
+    try {
+      for (const [i, f] of files.entries()) {
+        const at = (stage: string, pct: number) => p.update(`${i + 1}/${files.length} ${f.name}: ${stage}`, (i * 100 + pct) / files.length);
+        if (cancelled) {
+          rows.push({ name: f.name, note: '취소해서 읽지 않음' });
+          continue;
+        }
+        try {
+          at('준비 중…', 0);
+          const result = await recognize(f, at);
+          const { score } = this.openRecognized(result.data, f.name.replace(/\.[^.]+$/, '') + NATIVE_EXT);
+          if (result.source) await this.setSource({ path: result.source, name: f.name, systems: result.systems ?? [] }, false);
+          const row = { name: f.name, bars: score.masterBars.length, suspects: this.suspectsLeft().length };
+          const path = await saveBeside(f.path!, this.doc.fileName, saveNative(this.doc.score, this.sourceMeta()));
+          rows.push({ ...row, path });
+          this.docPath = path;
+          this.doc.fileName = path.split(/[\\/]/).pop()!;
+          this.doc.dirty = false;
+          $('fileName').textContent = this.doc.fileName;
+          await autosaveClear();
+        } catch (e) {
+          rows.push({ name: f.name, note: e instanceof Cancelled ? '취소해서 읽지 않음' : (e as Error).message });
+        }
+      }
+    } finally {
+      p.close();
+    }
+    // 검토 칸을 열어 둔 채였으면 마지막에 읽은 악보와 그 원본으로
+    this.updateStatus();
+    this.updateReview();
+    await this.followSourceTrack();
+    const done = rows.filter((r) => r.path);
+    if (!done.length && cancelled) return toast('인식을 취소했습니다.');
+    const folders = [...new Set(done.map((r) => r.path!.replace(/[\\/][^\\/]*$/, '')))];
+    const v = await choose(
+      `악보 ${files.length}개 중 ${done.length}개를 읽었습니다`,
+      `<table class="scan-result"><tr><th>악보</th><th>마디</th><th>의심 마디</th><th></th></tr>${rows
+        .map((r, i) =>
+          r.path
+            ? `<tr><td>${esc(r.path.split(/[\\/]/).pop()!)}</td><td>${r.bars}</td><td>${r.suspects}</td><td><button type="submit" value="${i}">열기</button></td></tr>`
+            : `<tr><td colspan="4">${esc(r.name)}<div class="fail">${esc(r.note ?? '')}</div></td></tr>`,
+        )
+        .join('')}</table>
+      ${folders.length ? `<p class="note">저장한 곳: ${folders.map(esc).join('<br>')}<br>나머지는 시작 화면의 최근 파일이나 [악보 열기]에서 열 수 있습니다.</p>` : ''}`,
+      [{ value: '', label: '닫기', primary: true }],
+    );
+    const pick = v ? rows[Number(v)] : null;
+    if (!pick?.path || pick.path === this.docPath) return;
+    const f = await openPath(pick.path);
+    if (f) await this.openFileObj(f);
   }
 
   /** 원본 파일 정하기. show면 바로 옆에 띄운다 */
@@ -1940,6 +2408,7 @@ export class App {
   /** 원본 보기 켜고 끄기. 원본을 모르는 악보(직접 만든 악보, 다른 프로그램 파일)는 대조할 PDF·사진을 고르게 한다 */
   private async toggleSource(on: boolean) {
     if (on) {
+      if (this.reviewPanel.visible) this.reviewPanel.show(false), $('reviewBtn').classList.remove('on'), document.querySelector('.workspace')!.classList.remove('with-review');
       if (!isDesktop()) return void (await info('원본 보기', '<p>원본 보기는 exe 프로그램에서 PDF·사진을 인식했을 때 쓸 수 있습니다.</p>'));
       let src = this.sourceFor() ?? (await this.pickSource());
       if (!src) return;
@@ -1975,6 +2444,7 @@ export class App {
   private sourceMeta() {
     return {
       source: this.source ?? undefined,
+      review: this.review.toMeta(),
       sources: this.trackSources.size ? Object.fromEntries([...this.trackSources].map(([k, v]) => [String(k), v])) : undefined,
     };
   }
@@ -2090,7 +2560,8 @@ export class App {
         <label class="check"><input type="radio" name="fmt" value="bscore" checked> <b>밴드 악보 편집기</b> (.bscore) — 편집한 내용을 빠짐없이 저장 (다시 열어 고칠 때)</label>
         <label class="check"><input type="radio" name="fmt" value="gp"> <b>Guitar Pro</b> (.gp) — Guitar Pro 7·8, 휴대폰 기타프로 앱</label>
         <label class="check"><input type="radio" name="fmt" value="musicxml"> <b>MusicXML</b> (.musicxml) — MuseScore, Sibelius, Finale</label>
-        <label class="check"><input type="radio" name="fmt" value="mid"> <b>MIDI</b> (.mid) — 반주 음원, 다른 음악 프로그램</label>
+        <label class="check"><input type="radio" name="fmt" value="mid"> <b>MIDI</b> (.mid) — 다른 음악 프로그램</label>
+        <label class="check"><input type="radio" name="fmt" value="wav"> <b>반주 음원</b> (.wav) — 트랙·빠르기를 골라 소리 파일로 (연습용 반주)</label>
         <label class="check"><input type="radio" name="fmt" value="pdf"> <b>PDF·인쇄</b> — 학생에게 나눠 줄 파트보</label>
         <label class="check"><input type="radio" name="fmt" value="png"> <b>그림</b> (.png) — 쪽마다 그림 파일 (메신저로 보내기, 태블릿에 저장)</label>
       </div>
@@ -2107,6 +2578,8 @@ export class App {
         return await this.exportXml();
       case 'mid':
         return await this.exportMidi();
+      case 'wav':
+        return await this.audioDialog();
       case 'pdf':
         return await this.printDialog();
       case 'png':
@@ -2279,7 +2752,7 @@ export class App {
     this.visible.add(idx);
     this.cursor = { ...this.cursor, track: idx, staff: 0, voice: 0, beat: 0, bar: 0 };
     this.render();
-    toast(`반주 트랙을 만들었습니다 (${n}마디, 코드 ${names.length}종류). 트랙 ⋯에서 악기·음량을 바꿀 수 있습니다.`, 5000);
+    toast(`반주 트랙을 만들었습니다 (${n}마디, 코드 ${names.length}종류). 트랙 메뉴에서 악기·음량을 바꿀 수 있습니다.`, 5000);
   }
 
   private async exportGp() {
@@ -2379,12 +2852,10 @@ export class App {
     else toast(`${report.added.join(', ')} 트랙을 가져왔습니다.`);
   }
 
-  private async bandDialog(given?: OpenedFile[]) {
-    if (!(await this.confirmDiscard())) return;
+  private async bandDialog(given?: OpenedFile[], confirmed = false) {
+    if (!confirmed && !(await this.confirmDiscard())) return;
     const files = given ?? (await openFiles());
     if (!files.length) return;
-    const guess = (name: string): tr.PartRole | '' =>
-      /보컬|멜로디|노래|vocal|melody/i.test(name) ? 'vocal' : /기타|guitar/i.test(name) ? 'guitar' : /베이스|bass/i.test(name) ? 'bass' : /키보드|피아노|keys|piano/i.test(name) ? 'keys' : /드럼|drum/i.test(name) ? 'drums' : '';
     const roleSelect = (i: number, g: string) =>
       `<select name="role${i}"><option value="">넣지 않음</option>${(Object.keys(tr.ROLE_NAMES) as tr.PartRole[])
         .map((r) => `<option value="${r}" ${r === g ? 'selected' : ''}>${tr.ROLE_NAMES[r]}</option>`)
@@ -2398,7 +2869,7 @@ export class App {
     const r = await showDialog(
       '밴드 총보 만들기',
       `<p>파일마다 어떤 파트인지 고르세요. 같은 곡의 파트별 악보여야 마디가 맞습니다.</p>
-      <table>${files.map((f, i) => `<tr><td>${esc(f.name)}</td><td>${roleSelect(i, guess(f.name))}</td></tr>`).join('')}</table>
+      <table>${files.map((f, i) => `<tr><td>${esc(f.name)}</td><td>${roleSelect(i, guessRole(f.name))}</td></tr>`).join('')}</table>
       <label class="field" style="margin-top:12px"><span>제목</span><input name="title" value="${esc(title)}"></label>
       <label class="field"><span>기타 카포 (원본 악보에 "Capo 2fret"처럼 적혀 있으면 그 숫자)</span><input type="number" name="capo" min="0" max="12" value="0"></label>
       ${scans ? `<p class="note">PDF·사진 ${scans}개는 인식부터 합니다. 한 쪽에 30초~1분 걸립니다.</p>` : ''}
@@ -2409,6 +2880,7 @@ export class App {
     const parts: tr.PartFile[] = [];
     /** parts와 같은 순서로 파트 원본 PDF·사진 (총보의 그 트랙 원본으로 붙인다) */
     const partSources: (SourceRef | null)[] = [];
+    const partHints: Hint[][] = [];
     const p = scans ? progress('파트 악보 인식 중', cancelRecognize) : null;
     try {
       for (const [i, f] of files.entries()) {
@@ -2424,13 +2896,15 @@ export class App {
           if (path) src = { path, name: f.name, systems: res.systems ?? [] };
         }
         partSources.push(src);
-        parts.push({ score: isScan(f.name) ? loadRecognized(data, this.settings) : this.loadAny(data, f.name), role, capo: role === 'guitar' ? Number(r.get('capo')) || 0 : undefined });
+        const partScore = isScan(f.name) ? loadRecognized(data, this.settings) : this.loadAny(data, f.name);
+        partHints.push(isScan(f.name) ? recognitionHints(data, partScore, partScore, partScore.tracks.map((_, k) => k)) : []);
+        parts.push({ score: partScore, role, capo: role === 'guitar' ? Number(r.get('capo')) || 0 : undefined });
       }
     } finally {
       p?.close();
     }
     if (!parts.length) return;
-    this.lastBand = { parts, title: String(r.get('title') || title), sources: partSources };
+    this.lastBand = { parts, title: String(r.get('title') || title), sources: partSources, hints: partHints };
     const report = await this.formCheck(false);
     if (!report) return;
     const attached = this.trackSources.size;
@@ -2462,6 +2936,20 @@ export class App {
       const src = srcs[o.part];
       if (src && ti < this.doc.score.tracks.length) this.trackSources.set(ti, { ...src, systems: mapSystems(src.systems, o.bars) });
     });
+    // 인식기가 남긴 의심 증거도 총보 마디로 옮긴다. 파일 하나에서 트랙이 여럿 나왔으면 순서대로 짝지을 수 있을 때만
+    this.review.sync(this.doc.score);
+    this.lastBand?.hints?.forEach((hints, part) => {
+      const from = [...new Set(hints.map((h) => h.track))].sort((a, b) => a - b);
+      const to = report.trackOrigins.flatMap((o, ti) => (o.part === part ? [ti] : []));
+      if (from.length !== to.length) return;
+      to.forEach((ti, k) => {
+        const mine = hints.filter((h) => h.track === from[k]);
+        this.review.setHints(report.trackOrigins[ti].bars.flatMap((b, bar) => mine.filter((h) => h.bar === b).map((h) => ({ ...h, track: ti, bar }))));
+      });
+    });
+    this.suspectCache = null;
+    this.updateStatus();
+    this.updateReview();
   }
 
   /**
@@ -2696,7 +3184,9 @@ export class App {
       ['Ctrl + Shift + V', '끼워 붙여넣기 (커서 마디 앞에 마디를 새로 넣고 붙임)'],
       ['Ctrl + 마우스 휠', '확대·축소'],
       ['F6', '원본 보기 켜고 끄기 (인식한 PDF를 옆에 나란히, 커서 줄을 원본에서 표시)'],
-      ['F8 / Shift + F8', '박자가 안 맞는 다음 / 앞 마디로 (빨간 밑줄 마디)'],
+      ['F7', '검토 켜고 끄기: 원본과 다를 것 같은 마디를 차례로 (Enter 원본과 같음, F8 건너뛰기)'],
+      ['Shift + Space', '커서 마디 하나만 그 트랙 소리로 듣기'],
+      ['F8 / Shift + F8', '박자가 안 맞는 다음 / 앞 마디로 (빨간 밑줄 마디). 검토 중에는 다음 / 앞 의심 마디로'],
       ['F9', '이 마디 박자 자동 맞춤 (모자라면 쉼표, 넘치면 뒤를 자름)'],
     ];
     info('단축키', `<table>${rows.map(([k, v]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(v)}</td></tr>`).join('')}</table>
@@ -2973,6 +3463,7 @@ export class App {
     const entering = this.scoreTool === 'note' || this.scoreTool === 'rest';
     const dur = entering ? this.toolDuration : beat.isEmpty ? this.inputDuration : beat.duration;
     const palette = $('palette');
+    palette.classList.toggle('rests', this.scoreTool === 'rest');
     const inkOn = this.ink?.enabled === true;
     $('inkBtn').classList.toggle('on', inkOn);
     $('inkBtn').setAttribute('aria-pressed', String(inkOn));
@@ -3033,11 +3524,11 @@ export class App {
             <input type="checkbox" data-tact="visible" title="악보에 보이기" ${this.visible.has(t.index) ? 'checked' : ''}>
             <span class="track-name" data-tact="focus" title="눌러서 이 트랙으로 커서 이동, 두 번 눌러 이름 바꾸기">${esc(t.name || `트랙 ${t.index + 1}`)}</span>
             <span class="track-kind">${kindLabel}</span>
-            <button class="more" data-tact="more" title="악기·튜닝·조바꿈·복제·지우기 등">⋯</button>
+            <button class="more icon-btn" data-tact="more" title="악기·튜닝·조바꿈·복제·지우기 등" aria-label="트랙 메뉴">${icon('more')}</button>
           </div>
           <div class="track-row">
-            <button data-tact="mute" class="${t.playbackInfo.isMute ? 'on' : ''}" title="소리 끄기">M</button>
-            <button data-tact="solo" class="${t.playbackInfo.isSolo ? 'on' : ''}" title="이 트랙만 듣기">S</button>
+            <button data-tact="mute" class="icon-btn ${t.playbackInfo.isMute ? 'on' : ''}" title="소리 끄기" aria-label="소리 끄기">${icon(t.playbackInfo.isMute ? 'volumeOff' : 'volume')}</button>
+            <button data-tact="solo" class="icon-btn ${t.playbackInfo.isSolo ? 'on' : ''}" title="이 트랙만 듣기" aria-label="이 트랙만 듣기">${icon('solo')}</button>
             <input type="range" data-tact="volume" min="0" max="16" value="${t.playbackInfo.volume}" title="음량">
           </div></div>`;
       })
@@ -3174,7 +3665,7 @@ export class App {
         track.playbackInfo.volume = v;
         if (live) {
           live.playbackInfo.volume = v;
-          this.api.changeTrackVolume([live], v / 16);
+          this.api.changeTrackVolume([live], (v / 16) * soundGain(live) * this.practice.gain(i));
         }
         doc.dirty = true;
         return;
@@ -3385,24 +3876,34 @@ export class App {
 
   private buildPlayer() {
     const p = $('player');
-    p.innerHTML = `<button class="play" id="playBtn" title="Space">▶ 재생</button>
-      <button id="stopBtn" title="Esc">■ 처음으로</button>
-      <span class="time" id="time">0:00 / 0:00</span>
+    p.innerHTML = `<div class="pl-main">
+        <button class="icon-btn" id="stopBtn" title="처음으로 (Esc)" aria-label="처음으로">${icon('start')}</button>
+        <button class="play" id="playBtn" title="재생 / 멈춤 (Space)" aria-label="재생"></button>
+        <span class="time" id="time">0:00 / 0:00</span></div>
       <span class="bpm" title="재생 빠르기 (악보는 바뀌지 않음)">
-        <button id="bpmDown" title="5 느리게">−</button>
-        <label>♩= <input id="bpm" type="number" min="20" max="400" step="1"></label>
-        <button id="bpmUp" title="5 빠르게">+</button>
+        <button class="icon-btn" id="bpmDown" title="5 느리게" aria-label="5 느리게">${icon('minus')}</button>
+        <label><span>♩=</span><input id="bpm" type="number" min="20" max="400" step="1" aria-label="재생 빠르기"></label>
+        <button class="icon-btn" id="bpmUp" title="5 빠르게" aria-label="5 빠르게">${icon('plus')}</button>
         <button id="bpmReset" class="link" hidden></button>
         <button id="bpmSave" class="link" hidden title="지금 재생 빠르기를 악보 빠르기로 적습니다 (저장하면 파일에 남음)">악보에 적기</button>
       </span>
-      <button id="loopBtn" title="악보에서 마우스로 구간을 끌어서 고른 뒤 누르세요">구간 반복</button>
-      <button id="metroBtn">메트로놈</button>
-      <button id="countBtn" title="재생 전에 한 마디 세기">카운트</button>
-      <label>전체 음량 <input type="range" id="master" min="0" max="1" step="0.05" value="1"></label>
+      <div class="pl-tools">
+        <button id="practiceBtn" title="구간 반복, 점점 빠르게, 내 파트 빼고 듣기, 반주 음원 저장">${icon('practice')}<span>연습</span></button>
+        <button id="loopBtn" title="고른 구간(없으면 곡 전체) 반복">${icon('loop')}<span>반복</span></button>
+        <button id="metroBtn" title="메트로놈">${icon('metronome')}<span>메트로놈</span></button>
+        <button id="countBtn" title="재생 전에 한 마디 세기">${icon('count')}<span>카운트</span></button></div>
       <span id="soundState" class="time"></span>
-      <button id="mixNote" class="link warn"></button>`;
+      <button id="mixNote" class="link warn"></button>
+      <label class="master" title="전체 음량">${icon('volume')}<input type="range" id="master" min="0" max="1" step="0.05" value="1" aria-label="전체 음량"></label>`;
+    this.updatePlayButton(false);
+    $('practiceBtn').onclick = () => {
+      this.endBarOnce?.();
+      this.practice.show(!this.practice.visible);
+      $('practiceBtn').classList.toggle('on', this.practice.visible);
+      $('loopBtn').classList.toggle('on', this.api.isLooping);
+    };
     $('playBtn').onclick = () => this.playPause();
-    $('stopBtn').onclick = () => ((this.playFrom = ''), this.api.stop());
+    $('stopBtn').onclick = () => this.rewind();
     const bpm = $('bpm') as HTMLInputElement;
     bpm.onchange = () => this.setBpm(Number(bpm.value));
     $('bpmDown').onclick = () => this.setBpm(this.currentBpm() - 5);
@@ -3412,7 +3913,7 @@ export class App {
     $('loopBtn').onclick = () => {
       this.api.isLooping = !this.api.isLooping;
       $('loopBtn').classList.toggle('on', this.api.isLooping);
-      if (this.api.isLooping && !this.api.playbackRange) toast('악보에서 반복할 구간을 마우스로 끌어서 고르세요. 고르지 않으면 곡 전체를 반복합니다.');
+      if (this.api.isLooping && !this.api.playbackRange) Practice.hint();
     };
     $('metroBtn').onclick = () => {
       this.api.metronomeVolume = this.api.metronomeVolume > 0 ? 0 : 1;
@@ -3431,7 +3932,8 @@ export class App {
       toast('모든 트랙의 혼자 듣기·소리 끔을 풀었습니다.');
     };
     $('soundState').textContent = '소리 불러오는 중…';
-    this.api.soundFontLoaded.on(() => ($('soundState').textContent = ''));
+    // 우리가 직접 준비하는 소리는 soundState()가 알려 준다
+    if (!this.sound) this.api.soundFontLoaded.on(() => ($('soundState').textContent = ''));
   }
 
   /** 악보 첫 빠르기 기준으로 지금 재생 빠르기(BPM) */
@@ -3516,10 +4018,56 @@ export class App {
     } as unknown as NonNullable<AlphaTabApi['customScrollHandler']>;
   }
 
+  /** 재생을 시작한 뒤 소리가 실제로 나오기 시작했는가, 그때까지 미뤄 둔 멈춤 */
+  private flowing = false;
+  private pendingStop: (() => void) | null = null;
+
+  /**
+   * alphaTab 1.8.4는 재생을 누른 직후(소리 장치를 붙이는 0.05~1초)에 멈추면 오류가 나고 그 뒤 재생이 무음이 되기도 한다.
+   * 그 사이에 멈추라고 하면 소리가 나오기 시작하는 순간 멈춘다
+   */
+  private whenFlowing(stop: () => void) {
+    if (this.api.playerState !== synth.PlayerState.Playing || this.flowing) return stop();
+    this.pendingStop = stop;
+  }
+
+  /** 멈추고 처음으로. 한 번도 재생하지 않았으면 소리 장치가 아직 없어 stop()이 오류를 내므로 그냥 둔다 */
+  private rewind() {
+    this.playFrom = '';
+    if (this.api.playerState === synth.PlayerState.Playing || this.api.tickPosition > 0) this.whenFlowing(() => this.api.stop());
+  }
+
   /** 마지막으로 재생을 시작한 커서 자리 (멈춤 뒤 커서를 안 옮겼으면 멈춘 곳부터 이어서) */
   private playFrom = '';
 
+  /** 소리 준비 (다른 웹앱에 끼워 쓸 때는 그쪽 사운드폰트를 쓰므로 null) */
+  private sound: SoundLoader | null = null;
+  /** 소리를 준비하는 동안 누른 재생: 준비되면 바로 시작한다 */
+  private playWhenReady: (() => void) | null = null;
+
+  private soundState(state: 'loading' | 'ready' | 'failed', error?: unknown) {
+    $('soundState').textContent = state === 'loading' ? '소리 준비 중…' : '';
+    if (state === 'failed') {
+      this.playWhenReady = null;
+      this.fail(error);
+    }
+    if (state !== 'ready' || !this.playWhenReady) return;
+    const start = this.playWhenReady;
+    this.playWhenReady = null;
+    // 방금 넘긴 소리를 재생기가 받아 준비됐다고 알릴 때까지 기다린다
+    let tries = 0;
+    const go = () => (this.api.isReadyForPlayback || ++tries > 100 ? start() : setTimeout(go, 50));
+    go();
+  }
+
   private playPause() {
+    if (this.sound && !this.sound.ready) {
+      // 한 번 더 누르면 기다리던 재생을 없던 일로
+      this.playWhenReady = this.playWhenReady ? null : () => this.playPause();
+      return this.updatePlayButton(!!this.playWhenReady);
+    }
+    // 마디 하나 듣기 중에 누르면 그 소리만 멈춘다
+    if (this.endBarOnce) return this.endBarOnce();
     if (this.api.playerState !== synth.PlayerState.Playing) {
       const c = this.cursor;
       const key = `${c.track}/${c.staff}/${c.bar}/${c.voice}/${c.beat}/${this.doc.revision}`;
@@ -3528,7 +4076,7 @@ export class App {
       // absolutePlaybackStart는 악보 순서의 위치라 도돌이표 뒤 마디에서는 실제 재생 위치(펼친 순서)와 어긋난다.
       // 재생 데이터의 위치표(tickCache)에서 그 박자가 처음 연주되는 자리를 찾는다 (없으면 악보 순서 위치)
       const t = live ? (cache?.getBeatStart(live) || live.absolutePlaybackStart) : 0;
-      const range = this.api.playbackRange;
+      const range = this.practice.range ? null : this.api.playbackRange;
       // 끌어서 고른 재생 구간이 있어도, 커서를 그 구간 밖으로 옮겼으면 구간을 풀고 커서부터 재생한다
       if (range && live && (t < range.startTick || t > range.endTick)) {
         this.api.playbackRange = null;
@@ -3538,11 +4086,16 @@ export class App {
       if (live && !this.api.playbackRange && !(paused && key === this.playFrom)) this.api.tickPosition = t;
       this.playFrom = key;
     }
+    if (this.api.playerState === synth.PlayerState.Playing) return this.whenFlowing(() => this.api.pause());
     this.api.playPause();
   }
 
   private updatePlayButton(playing: boolean) {
-    $('playBtn').textContent = playing ? '❚❚ 멈춤' : '▶ 재생';
+    const b = $('playBtn');
+    b.innerHTML = icon(playing ? 'pause' : 'play');
+    b.setAttribute('aria-label', playing ? '멈춤' : '재생');
+    b.classList.toggle('playing', playing);
+    $('loopBtn').classList.toggle('on', this.api.isLooping);
   }
 
   private updateTime(cur: number, end: number) {
@@ -3567,7 +4120,7 @@ export class App {
     const cmd = m.command ? `claude mcp add band-score -- ${[m.command.command, ...m.command.args].map(q).join(' ')}` : '';
     const state = st.installed
       ? st.current
-        ? '<p class="note">✔ Claude 데스크톱에 이미 연결돼 있습니다.</p>'
+        ? '<p class="note">Claude 데스크톱에 이미 연결돼 있습니다.</p>'
         : '<p class="note">Claude 데스크톱에 예전 위치의 편집기가 연결돼 있습니다. 이 편집기로 바꾸려면 <b>다시 연결</b>을 누르세요.</p>'
       : '';
     const r = await choose(
@@ -3689,6 +4242,7 @@ export class App {
         return {
           text: [
             `파일: ${this.doc.fileName}${this.docPath ? ` (${this.docPath})` : ' (아직 파일로 저장 안 함)'}${this.doc.dirty ? ', 저장 안 한 변경 있음' : ''}`,
+            `의심 마디 ${this.suspectsLeft().length}개 (목록은 suspect_bars), 확인한 마디 ${this.review.countChecked()}개`,
             `제목: ${s.title}, 빠르기 ♩=${s.tempo}, 전체 ${s.masterBars.length}마디`,
             `트랙:\n${tracks.join('\n')}`,
             `원본(인식한 PDF·사진): ${source}`,
@@ -3731,8 +4285,27 @@ export class App {
         const bars = [...new Set(lines.map((l) => l.bar))].sort((a, b) => a - b);
         return { text: `고쳤습니다 (편집기에서 Ctrl+Z로 되돌릴 수 있음).\n${bars.map((b) => `# ${b + 1}마디: ${barHeader(score(), t, b)}`).join('\n')}` };
       }
+      case 'suspect_bars': {
+        const only = args.track !== undefined ? this.mcpTrack(args) : null;
+        const left = this.suspectsLeft().filter((x) => only === null || x.track === only);
+        const max = 60;
+        const lines = ordered(left, args.order === 'score' ? 'score' : 'worst')
+          .slice(0, max)
+          .map((x) => `트랙 ${x.track} ${x.bar + 1}마디: ${x.reasons.map((r) => r.text).join(' / ')}`);
+        const head = `남은 의심 마디 ${left.length}개, 원본과 맞다고 확인한 마디 ${this.review.countChecked()}개`;
+        const foot = left.length > max ? `\n# (${max}개까지만. 나머지는 확인을 마친 뒤 다시 부르세요)` : '';
+        return { text: `${head}\n${lines.join('\n')}${foot}\n# 짐작으로 고른 목록이라 목록에 없는 마디도 틀릴 수 있습니다.` };
+      }
+      case 'mark_checked': {
+        const t = this.mcpTrack(args);
+        const list = (Array.isArray(args.bars) ? args.bars : [args.bars]).map((b) => this.mcpBar(b, 'bars'));
+        const on = args.checked !== false;
+        for (const b of list) this.reviewMark(t, b, on);
+        return { text: `트랙 ${t}: ${list.map((b) => b + 1).join(' ')}마디를 ${on ? '확인함으로 표시했습니다' : '확인 안 함으로 되돌렸습니다'}. 남은 의심 마디 ${this.suspectsLeft().length}개` };
+      }
       case 'original_image': {
-        const src = this.sourceFor();
+        const track = args.track !== undefined ? this.mcpTrack(args) : this.cursor.track;
+        const src = this.sourceFor(track);
         if (!src) throw new Error('이 악보에는 원본(인식한 PDF·사진)이 연결돼 있지 않습니다. 편집기에서 "원본 보기"로 원본 파일을 고르게 사용자에게 부탁하세요.');
         if (args.page !== undefined) {
           const img = await pageImage(src.path, Number(args.page) - 1);
@@ -3746,7 +4319,8 @@ export class App {
         if (!systems.length) throw new Error(`${bar + 1}마디가 원본의 어느 단인지 모릅니다. page로 쪽 전체를 보세요.`);
         const byPage = new Map<number, [number, number]>();
         for (const x of systems) {
-          const [y0, y1] = this.sourceView.spanOf(src.systems.indexOf(x), src.systems);
+          const i = src.systems.indexOf(x);
+          const [y0, y1] = args.track !== undefined ? this.staffSpan(track, src, i) : this.sourceView.spanOf(i, src.systems);
           const cur = byPage.get(x[0]);
           byPage.set(x[0], cur ? [Math.min(cur[0], y0), Math.max(cur[1], y1)] : [y0, y1]);
         }
@@ -3759,7 +4333,14 @@ export class App {
           pages.push(`${page + 1}쪽`);
         }
         const lastSys = systems[systems.length - 1];
-        return { text: `원본 ${pages.join(', ')}: 편집기 ${systems[0][3] + 1}~${lastSys[3] + lastSys[4]}마디가 든 단 (원본에 적힌 마디 번호는 다를 수 있음)`, images };
+        // 어느 칸이 그 마디인지 (그림 왼쪽 끝 0% ~ 오른쪽 끝 100%)
+        const spots = Array.from({ length: Math.min(to - bar + 1, 16) }, (_, k) => bar + k).flatMap((b) => {
+          const sys = systems.find((x) => x[3] <= b && x[3] + x[4] > b);
+          const x = sys && barSpan(sys, b);
+          return x && sys[5] ? [`${b + 1}마디 ${Math.round(x[0] * 100)}~${Math.round(x[1] * 100)}%`] : [];
+        });
+        const where = spots.length ? `\n가로 자리(그림 왼쪽 0% ~ 오른쪽 100%): ${spots.join(', ')}` : '';
+        return { text: `원본 ${pages.join(', ')}: 편집기 ${systems[0][3] + 1}~${lastSys[3] + lastSys[4]}마디가 든 단 (원본에 적힌 마디 번호는 다를 수 있음)${where}`, images };
       }
       case 'set_repeat': {
         const from = this.mcpBar(args.from, 'from');
@@ -3855,8 +4436,11 @@ export class App {
     if (this.sel) parts.push(`<b>선택: ${this.sel.from + 1}~${this.sel.to + 1}마디</b> (Ctrl+C 복사, Ctrl+X 잘라내기, Delete 비우기)`);
     const fill = ed.barFill(bar);
     if (fill !== 0) parts.push(`<span class="warn">${fill < 0 ? '이 마디는 박자가 모자랍니다' : '이 마디는 박자가 넘칩니다'} (F9 자동 맞춤)</span>`);
+    // 의심 마디는 인식한 악보에서만 알린다 (직접 만든 악보에는 쓸데없는 참견)
+    const left = this.source || this.trackSources.size || this.reviewPanel.visible ? this.suspectsLeft().length : 0;
+    if (left && !this.reviewPanel.visible) parts.push(`<button class="link" data-cmd-status="review" title="원본과 다를 것 같은 마디를 차례로 확인합니다 (F7)">의심 마디 ${left}개 검토</button>`);
     const problems = this.problemCount();
-    if (problems) parts.push(`<button class="link" data-cmd-status="next-problem" title="박자가 안 맞는 다음 마디로 (F8)">박자 안 맞는 마디 ${problems}개 ▸</button>`);
+    if (problems && !left) parts.push(`<button class="link" data-cmd-status="next-problem" title="박자가 안 맞는 다음 마디로 (F8)">박자 안 맞는 마디 ${problems}개</button>`);
     $('statusInfo').innerHTML = parts.map((p) => `<span>${p}</span>`).join('');
     $('statusInfo').querySelector<HTMLButtonElement>('[data-cmd-status]')?.addEventListener('click', (e) => this.cmd((e.currentTarget as HTMLElement).dataset.cmdStatus!));
   }

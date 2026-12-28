@@ -1,6 +1,6 @@
 {
   "VERSION": "1.0.0",
-  "INSTRUCTIONS": "밴드 악보 편집기(교사용 밴드 악보 편집 프로그램)를 조작한다. 편집기 창에 바뀐 내용이 바로 보이고, 모든 수정은 편집기에서 Ctrl+Z로 되돌릴 수 있다.\n일반적인 작업: PDF·사진 악보를 인식한 결과를 원본과 비교해 고치기.\n1) get_status로 파일·트랙·박자 안 맞는 마디·원본 정보와 '마디 글' 형식을 확인한다.\n2) original_image로 원본 악보 그림을 보고, read_bars로 같은 마디의 지금 내용을 읽는다.\n3) 다른 곳을 write_bars로 고친다(한 번에 여러 마디). 결과의 '박자 맞음/모자람/넘침'을 확인한다.\n4) 도돌이표·1번/2번 괄호는 set_repeat, 마디 넣기/지우기는 insert_bars/delete_bars.\n5) 끝나면 사용자에게 알리고, 원하면 save. 사용자가 직접 고친 마디는 묻지 않고 바꾸지 않는다.\n원본 TAB 읽는 법: 맨 윗줄이 줄 1. 동그라미 친 숫자는 보통 2분음표 이상, 괄호 친 숫자는 붙임줄로 이어진 음(~).\n마디 안에서 붙임줄로 이어진 음은 원본에 숫자 없이 기둥만 있는 경우가 많다.",
+  "INSTRUCTIONS": "밴드 악보 편집기(교사용 밴드 악보 편집 프로그램)를 조작한다. 편집기 창에 바뀐 내용이 바로 보이고, 모든 수정은 편집기에서 Ctrl+Z로 되돌릴 수 있다.\n일반적인 작업: PDF·사진 악보를 인식한 결과를 원본과 비교해 고치기.\n1) get_status로 파일·트랙·박자 안 맞는 마디·원본 정보와 '마디 글' 형식을 확인한다.\n2) suspect_bars로 잘못 읽었을 것 같은 마디와 까닭을 본다. 마디마다 original_image(track, bar)로 원본 그림을 보고, read_bars로 같은 마디의 지금 내용을 읽는다.\n3) 다른 곳을 write_bars로 고친다(한 번에 여러 마디). 결과의 '박자 맞음/모자람/넘침'을 확인한다. 원본과 같다고 눈으로 확인한 마디만 mark_checked로 표시한다.\n4) 도돌이표·1번/2번 괄호는 set_repeat, 마디 넣기/지우기는 insert_bars/delete_bars.\n5) 끝나면 사용자에게 알리고, 원하면 save. 사용자가 직접 고친 마디는 묻지 않고 바꾸지 않는다.\n원본 TAB 읽는 법: 맨 윗줄이 줄 1. 동그라미 친 숫자는 보통 2분음표 이상, 괄호 친 숫자는 붙임줄로 이어진 음(~).\n마디 안에서 붙임줄로 이어진 음은 원본에 숫자 없이 기둥만 있는 경우가 많다.",
   "TOOLS": [
     {
       "name": "get_status",
@@ -73,8 +73,52 @@
       }
     },
     {
+      "name": "suspect_bars",
+      "description": "인식이 틀렸을 것 같은 마디 목록과 까닭(박자 안 맞음, 비슷한 마디와 다름, 조표 밖의 음, 손이 닿지 않는 화음, 오선과 TAB이 다름 등). 이미 확인한 마디는 빠진다. order: level(의심 큰 순, 기본) 또는 score(악보 순).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "track": {
+            "type": "integer"
+          },
+          "order": {
+            "type": "string",
+            "enum": [
+              "level",
+              "score"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "mark_checked",
+      "description": "원본과 맞는지 확인을 마친 마디에 '확인함'을 표시한다(의심 목록에서 빠지고 파일에 함께 저장). 그 뒤 마디를 고치면 표시는 저절로 풀린다. 원본 그림을 실제로 보고 견준 마디에만 쓸 것. checked=false면 표시를 되돌린다.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "track": {
+            "type": "integer"
+          },
+          "bars": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "checked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "track",
+          "bars"
+        ]
+      }
+    },
+    {
       "name": "original_image",
-      "description": "인식에 쓴 원본 악보(PDF·사진) 그림. bar(와 to)를 주면 그 마디가 든 단만 잘라서(원본의 마디 위치를 알 때), page를 주면 그 쪽 전체(1부터). 원본에 적힌 마디 번호와 편집기 마디 번호는 도돌이 정리 등으로 다를 수 있으니 내용으로 맞춰 볼 것.",
+      "description": "인식에 쓴 원본 악보(PDF·사진) 그림. bar(와 to)를 주면 그 마디가 든 단만 잘라서(원본의 마디 위치를 알 때), page를 주면 그 쪽 전체(1부터). 원본에 적힌 마디 번호와 편집기 마디 번호는 도돌이 정리 등으로 다를 수 있으니 내용으로 맞춰 볼 것. track을 주면 그 트랙의 원본에서 그 파트 줄만 자른다. 마디 경계를 알면 그림에서 각 마디의 가로 자리(%)도 알려 준다.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -85,6 +129,9 @@
             "type": "integer"
           },
           "page": {
+            "type": "integer"
+          },
+          "track": {
             "type": "integer"
           }
         }

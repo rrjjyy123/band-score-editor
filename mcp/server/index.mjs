@@ -13,6 +13,10 @@ const { VERSION, INSTRUCTIONS, TOOLS } = JSON.parse(readFileSync(new URL('./tool
 
 // ---------- 편집기 연결 ----------
 
+const DATA_DIR = join(process.env.APPDATA || join(process.env.USERPROFILE || '.', 'AppData', 'Roaming'), 'band-score');
+const BRIDGE_FILE = join(DATA_DIR, 'bridge.json'); // 켜져 있는 편집기의 포트·토큰
+const APP_FILE = join(DATA_DIR, 'app.json'); // 편집기 exe 위치
+
 function readJson(path) {
   try {
     return JSON.parse(readFileSync(path, 'utf8'));

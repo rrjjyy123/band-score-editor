@@ -7,10 +7,10 @@
   </head>
   <body>
     <header class="topbar">
-      <div class="brand">밴드 악보 편집기</div>
+      <button class="brand" data-cmd="home" title="시작 화면"><i data-icon="music"></i><span>밴드 악보 편집기</span></button>
       <nav class="menu">
         <div class="dd">
-          <button class="dd-btn">파일 ▾</button>
+          <button class="dd-btn">파일</button>
           <div class="dd-list">
             <button data-cmd="new">새 악보… <kbd>Ctrl+N</kbd></button>
             <button data-cmd="open" title="악보 파일(.bscore·.gp·MusicXML)은 바로 열고, PDF·사진은 인식해서 엽니다">열기 (악보·PDF·사진)… <kbd>Ctrl+O</kbd></button>
@@ -25,7 +25,7 @@
           </div>
         </div>
         <div class="dd">
-          <button class="dd-btn">악보 ▾</button>
+          <button class="dd-btn">악보</button>
           <div class="dd-list">
             <button data-cmd="info">제목·작곡가·빠르기…</button>
             <button data-cmd="transpose">조바꿈…</button>
@@ -54,7 +54,7 @@
           </div>
         </div>
         <div class="dd">
-          <button class="dd-btn">트랙 ▾</button>
+          <button class="dd-btn">트랙</button>
           <div class="dd-list">
             <button data-cmd="add-track">새 트랙 추가…</button>
             <button data-cmd="merge" title="다른 파일의 트랙을 이 악보에 붙입니다">다른 파일에서 트랙 가져오기…</button>
@@ -65,13 +65,15 @@
           </div>
         </div>
         <span class="sep"></span>
-        <button data-cmd="undo" class="icon" title="실행 취소 (Ctrl+Z)">↶</button>
-        <button data-cmd="redo" class="icon" title="다시 실행 (Ctrl+Y)">↷</button>
+        <button data-cmd="undo" class="icon-btn" aria-label="실행 취소" title="실행 취소 (Ctrl+Z)"><i data-icon="undo"></i></button>
+        <button data-cmd="redo" class="icon-btn" aria-label="다시 실행" title="다시 실행 (Ctrl+Y)"><i data-icon="redo"></i></button>
         <span class="sep"></span>
-        <button data-cmd="source" id="sourceBtn" title="인식한 원본 PDF·사진을 옆에 나란히 놓고 대조합니다 (F6)">원본 보기</button>
-        <button data-cmd="help" class="icon" title="단축키·도움말">?</button>
+        <button data-cmd="review" id="reviewBtn" title="원본과 다를 것 같은 마디를 골라 원본 조각과 나란히 놓고 차례로 확인합니다 (F7)"><i data-icon="review"></i><span>검토</span></button>
+        <button data-cmd="source" id="sourceBtn" title="인식한 원본 PDF·사진을 옆에 나란히 놓고 대조합니다 (F6)"><i data-icon="columns"></i><span>원본 보기</span></button>
+        
       </nav>
       <div class="file-name" id="fileName"></div>
+      <button data-cmd="help" class="icon-btn" title="단축키·도움말" aria-label="단축키·도움말"><i data-icon="help"></i></button>
     </header>
 
     <div>
@@ -107,23 +109,42 @@
       <aside class="source" id="source" hidden>
         <div class="source-head">
           <b id="sourceName">원본</b>
-          <span class="hint">줄을 누르면 그 마디로 이동</span>
+          <span class="hint">마디를 누르면 그 마디로 이동</span>
           <span class="grow"></span>
           <button id="sourcePick" title="이 트랙(또는 모든 트랙)의 원본 PDF·사진을 다른 파일로 고릅니다">다른 원본…</button>
-          <button id="sourceZoomOut" title="원본 작게">−</button>
-          <button id="sourceZoomIn" title="원본 크게">+</button>
-          <button id="sourceClose" title="원본 닫기">✕</button>
+          <button id="sourceZoomOut" title="원본 작게" class="icon-btn" aria-label="원본 작게"><i data-icon="minus"></i></button>
+          <button id="sourceZoomIn" title="원본 크게" class="icon-btn" aria-label="원본 크게"><i data-icon="plus"></i></button>
+          <button id="sourceClose" title="원본 닫기" class="icon-btn" aria-label="원본 닫기"><i data-icon="x"></i></button>
         </div>
         <div class="source-pages" id="sourcePages"></div>
       </aside>
+      <aside class="review" id="review" aria-label="검토" hidden></aside>
     </main>
 
-    <footer class="player" id="player"></footer>
+    <footer class="dock">
+      <div class="practice" id="practice" hidden></div>
+      <div class="player" id="player"></div>
+    </footer>
     <div class="status" id="status">
       <div class="status-info" id="statusInfo"></div>
       <label class="zoom" title="Ctrl + 마우스 휠로도 됩니다">확대 <input type="range" id="zoom" min="50" max="200" step="10" value="100" /><span id="zoomVal">100%</span></label>
     </div>
-    <div class="toast" id="toast" hidden></div>
+    <section class="home" id="home" hidden aria-label="시작 화면">
+      <div class="home-in">
+        <div class="home-start">
+          <h1>무엇을 할까요?</h1>
+          <button class="home-main" data-cmd="open-scan"><i data-icon="scan"></i><span><b>PDF·사진 악보 읽기</b><small>악보를 읽어 고칠 수 있는 악보로 바꾸고, 의심스러운 마디를 골라 줍니다</small></span></button>
+          <div class="home-grid">
+            <button data-cmd="open"><i data-icon="folder"></i><span><b>악보 열기</b><small>.bscore, Guitar Pro, MusicXML</small></span></button>
+            <button data-cmd="band"><i data-icon="layers"></i><span><b>밴드 총보 만들기</b><small>파트별 악보를 한 곡으로</small></span></button>
+            <button data-cmd="new"><i data-icon="filePlus"></i><span><b>새 악보</b><small>빈 악보에 직접 쓰기</small></span></button>
+            <button data-cmd="demo"><i data-icon="music"></i><span><b>예제 둘러보기</b><small>짧은 리프로 기능 익히기</small></span></button>
+          </div>
+        </div>
+        <div class="home-recent"><h2>최근 파일</h2><div id="homeRecent"></div></div>
+      </div>
+    </section>
+    <div class="toast" id="toast" role="status" hidden></div>
     <dialog id="dialog"></dialog>
     <div class="drop" id="drop" hidden>
       <div class="drop-zone" data-drop="open"><b>새로 열기</b><span>악보 파일은 바로, PDF·사진은 인식해서 엽니다.<br />여러 개를 놓으면 밴드 총보로 합칩니다.</span></div>

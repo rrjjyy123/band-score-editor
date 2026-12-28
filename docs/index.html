@@ -74,13 +74,14 @@
         <section class="sec" id="pdf">
           <p class="kicker">2</p>
           <h2>PDF 악보를 편집 가능한 악보로</h2>
-          <p>메뉴 <b>파일 ▸ 열기</b>에서 PDF나 악보 사진(PNG·JPG)을 고르면 인식해서 악보로 열어요. Guitar Pro(.gp), MusicXML, 이 프로그램 파일(.bscore)은 그대로 열려요.</p>
+          <p>메뉴 <b>파일 ▸ 열기</b>에서 PDF나 악보 사진(PNG·JPG)을 고르면 인식해서 악보로 열어요. Guitar Pro(.gp), MusicXML, 이 프로그램 파일(.bscore)은 그대로 열려요. PDF·사진은 <b>여러 개를 한 번에</b> 골라 한 곡으로 이어 읽거나, 따로 읽거나, 밴드 총보로 합칠 수 있어요.</p>
           <div class="cards two">
             <article class="card"><span class="tag indigo">1초 안팎</span><h3>Finale로 만든 PDF</h3><p>글자와 선이 그대로 들어 있는 PDF(구입한 악보 PDF에 많아요)는 PDF 안의 음표·TAB 숫자·가사·코드·도돌이표를 바로 읽어서 원본과 거의 같게 나와요.</p></article>
             <article class="card"><span class="tag orange">곡당 1~5분</span><h3>스캔·사진 PDF</h3><p>그림으로 된 PDF는 악보 인식 엔진(Audiveris)으로 읽어요. 기타·베이스 TAB은 원본의 줄·프렛을 그대로 읽지만, 틀린 곳은 고쳐야 해요. 인식 중에 <b>취소</b>할 수 있어요.</p></article>
           </div>
           <h3 class="sub">인식한 뒤 확인하기</h3>
           <ul class="checks">
+            <li><b>검토 (F7)</b>: 원본과 다를 것 같은 마디를 골라 원본 조각과 나란히 보여 줘요. 맞으면 <kbd>Enter</kbd>로 확인하고 다음 마디로 넘어가요. 짐작으로 고른 목록이라 여기 없는 마디도 틀릴 수 있어요.</li>
             <li><b>원본 보기 (F6)</b>: 원본 PDF를 오른쪽에 나란히 띄워요. 커서가 있는 줄이 원본에 표시되고, 원본의 줄을 누르면 그 마디로 가요.</li>
             <li><b>틀린 마디</b>: 박자가 안 맞는 마디에는 빨간 밑줄이 생겨요. <kbd>F8</kbd> 다음 문제 마디, <kbd>F9</kbd> 자동 맞춤(모자라면 쉼표를 채워요).</li>
             <li><b>자동 정리 되돌리기</b>: 인식 뒤 자동으로 정리한 것은 인식 완료 창에 목록으로 나오고, <kbd>Ctrl</kbd>+<kbd>Z</kbd> 한 번이면 정리 전으로 돌아가요.</li>
@@ -131,6 +132,7 @@
             <li><b>저장</b>: <kbd>Ctrl</kbd>+<kbd>S</kbd>는 이 프로그램 파일(.bscore). 원본 PDF 위치까지 기억해서 다시 열어도 원본 보기가 돼요. 저장 중 꺼져도 기존 파일이 남고, 덮어쓰기 전 내용은 <code>.bscore.bak</code>에 한 벌 남아요.</li>
             <li><b>다른 이름으로 저장</b>: Guitar Pro 7(.gp), MusicXML(MuseScore 등), MIDI, 그림(PNG). <b>인쇄/파트보</b>에서 프린터를 <i>Microsoft Print to PDF</i>로 고르면 PDF로 저장돼요.</li>
             <li><b>재생</b>: 트랙마다 음소거·혼자 듣기·음량, 빠르기, 구간 반복, 메트로놈. <kbd>Space</kbd>로 커서 위치부터 재생해요.</li>
+            <li><b>연습</b>: 구간 반복, 점점 빠르게, 내 파트 빼고 듣기. 반주를 음원 파일로 저장할 수도 있어요.</li>
           </ul>
           <div class="callout ok">
             <b>밴드부와 같이 연습하려면</b>
@@ -151,7 +153,7 @@
                 <tr><th><kbd>A</kbd>~<kbd>G</kbd></th><td>오선에 음 입력 (Shift를 누르면 화음에 더하기)</td></tr>
                 <tr><th><kbd>+</kbd> <kbd>-</kbd> <kbd>.</kbd> <kbd>/</kbd></th><td>음 길이 짧게·길게 / 점음표 / 셋잇단음표</td></tr>
                 <tr><th><kbd>R</kbd> · <kbd>Delete</kbd></th><td>쉼표로 바꾸기 · 커서의 음 지우기</td></tr>
-                <tr><th><kbd>F6</kbd> <kbd>F8</kbd> <kbd>F9</kbd></th><td>원본 보기 · 다음 문제 마디 · 박자 자동 맞춤</td></tr>
+                <tr><th><kbd>F6</kbd> <kbd>F7</kbd> <kbd>F8</kbd> <kbd>F9</kbd></th><td>원본 보기 · 검토 · 다음 문제 마디 · 박자 자동 맞춤</td></tr>
                 <tr><th><kbd>Space</kbd></th><td>재생 / 멈춤</td></tr>
                 <tr><th><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></th><td>실행 취소 / 다시 실행</td></tr>
                 <tr><th><kbd>Ctrl</kbd>+<kbd>C</kbd> <kbd>V</kbd></th><td>마디 복사·붙여넣기 (Ctrl+Shift+V는 끼워 붙이기)</td></tr>
@@ -182,7 +184,7 @@
             </details>
             <details>
               <summary>인식이 오래 걸리거나 결과가 이상해요</summary>
-              <p>스캔·사진 PDF는 곡당 몇 분 걸려요. 해상도가 낮거나 기울어진 사진은 틀린 곳이 많아요. 원본 보기(F6)로 대조하면서 F8로 문제 마디를 찾아 고치거나, Claude에게 원본과 비교해 고쳐 달라고 해 보세요.</p>
+              <p>스캔·사진 PDF는 곡당 몇 분 걸려요. 컴퓨터 메모리가 부족하면 훨씬 느려지니, 안 쓰는 프로그램을 닫고 인식해 보세요. 해상도가 낮거나 기울어진 사진은 틀린 곳이 많아요. 원본 보기(F6)로 대조하면서 F8로 문제 마디를 찾아 고치거나, Claude에게 원본과 비교해 고쳐 달라고 해 보세요.</p>
             </details>
             <details>
               <summary>폴더를 옮기고 싶어요</summary>

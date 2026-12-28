@@ -7,6 +7,7 @@ Finale 악보는 PDF 안에 음표머리·쉼표·꼬리·음자리표가 Maestr
 좌표는 PDF 포인트(1/72인치), y는 아래로 갈수록 크다.
 """
 
+import itertools
 import os
 import math
 import re
@@ -24,7 +25,8 @@ except ImportError:  # 옛 이름
 HEAD_BLACK = {"œ", "\ue0a4", "Ï"}
 HEAD_HALF = {"˙", "\ue0a3", "ú"}
 HEAD_WHOLE = {"w", "\ue0a2"}
-HEAD_X = {"y", "X", "x", "\ue0a9", "S", "\uf0c0"}      # 데드 노트·드럼 x 머리
+HEAD_CIRCLE_X = {"Y", "\ue0b3"}                 # ⊗ 머리: 드럼 크래시(글자로 ride라 적혀 있으면 라이드)
+HEAD_X = {"y", "X", "x", "\ue0a9", "S", "\uf0c0"} | HEAD_CIRCLE_X      # 데드 노트·드럼 x 머리
 HEAD_DIAMOND = {"O", "\ue0d9", "|"}           # '|' = 속 빈 마름모(2분음표 길이, 하모닉스)
 HEAD_SLASH = {"\uf0f3", "Û", "\ue100"}       # 리듬 빗금(앞 화음을 다시 침)
 MUTE_SLASH = {"\uf0c0"}                         # x 빗금(뮤트 스트로크)
@@ -318,6 +320,8 @@ class Note:
     tie_stop: bool = False
     midi: int = None
     open: bool = False  # 드럼: 머리 위 'o' 표시(열린 하이햇)
+    closed: bool = False    # 드럼: 머리 위 '+' 표시(닫힌 하이햇). 'Open H.H →' 구간 안에서도 닫는다
+    hat: str = ""       # 드럼: 글자 표시로 정해진 심벌 'open'·'half'·'ride'·'crash'
 
 
 @dataclass
@@ -337,6 +341,9 @@ class Event:
     nbeam: int = 0
     lyrics: dict = field(default_factory=dict)
     kind: str = "black"
+    slash: bool = False         # TAB: 앞 화음을 다시 치는 빗금
+    tie_in: bool = False        # 빗금이 앞 박에서 붙임줄로 이어짐
+    tie_out: bool = False       # 빗금이 다음 박으로 붙임줄로 이어짐
 
 
 def _poly_y(pts, x):
@@ -393,6 +400,7 @@ class PageReader:
                 s, d = _nearest_staff(st, g.y)
             if s is not None and d < 9:
                 placed[id(g)] = s
+        self._heads_by_stem(five, heads, placed)
         # 점은 가까운 음표머리의 오선을 따른다
         hs = [g for g in heads if id(g) in placed]
         for g in pg.glyphs:
@@ -411,6 +419,34 @@ class PageReader:
             return any(round(v[0], 1) == x and v[1] < bot + 1 and v[2] > top - 1 for x, top, bot in barx)
         self.stems = [v for v in pg.vlines if v[3] < 1.3 and v[2] - v[1] > 3 and not on_barline(v)]
         self.beams = [f for f in pg.fills if f[3] - f[1] < 12 and f[2] - f[0] > 1.5]
+
+    def _heads_by_stem(self, five, heads, placed):
+        """두 오선 사이의 음은 거리가 아니라 기둥이 닿는 오선에 붙인다. 피아노 윗단의 낮은 화음(덧줄 여럿)이
+        아랫단에 더 가까워 왼손 음으로 읽히던 것."""
+        stems = [v for v in self.pg.vlines if v[3] < 1.3 and v[2] - v[1] > 3]
+        moved = []
+        for h in heads:
+            if id(h) not in placed:
+                continue
+            up = max((t for t in five if t.bottom < h.y), key=lambda t: t.bottom, default=None)
+            dn = min((t for t in five if t.top > h.y), key=lambda t: t.top, default=None)
+            if up is None or dn is None or any(up.bottom < t.top < dn.top for t in self.pg.staves):
+                continue
+            for x, y0, y1, _ in stems:
+                if not (y0 - 0.6 * up.sp <= h.y <= y1 + 0.6 * up.sp) or min(abs(x - h.x), abs(x - h.x - h.w)) >= 0.9:
+                    continue
+                a, b = y0 <= up.bottom + 0.2, y1 >= dn.top - 0.2
+                if a != b:
+                    to = up if a else dn
+                    if placed[id(h)] is not to:
+                        placed[id(h)] = to
+                        moved.append((h, to))
+                break
+        for h, to in moved:         # 그 음에 붙은 임시표도 함께
+            for g in self.pg.glyphs:
+                if (g.ch in SHARP or g.ch in FLAT or g.ch in NATURAL) and 0 < h.x - g.x < 3.2 * to.sp \
+                        and abs(g.y - h.y) < 0.35 * to.sp:
+                    placed[id(g)] = to
 
     # -------------------------------------------------- 오선 머리(음자리표·조표·박자표)
     def clef_of(self, s):
@@ -438,6 +474,57 @@ class PageReader:
 def _attached_acc(acc, heads, sp):
     """임시표가 오른쪽 가까이 같은 높이의 음표머리에 붙어 있는가."""
     return any(0 < h.x - acc.x < 3.2 * sp and abs(h.y - acc.y) < 0.35 * sp for h in heads)
+
+
+# 조표가 놓이는 자리(맨 아랫줄 = 0, 한 칸 위 = 1): 높은음자리표 기준. 낮은음자리표는 두 칸 아래
+KEY_SHARPS = [8, 5, 9, 6, 3, 7, 4]
+KEY_FLATS = [4, 7, 3, 6, 2, 5, 1]
+
+
+def key_signature(glyphs, s, clef):
+    """마디 첫머리의 임시표들 → 조표(+올림표 수, -내림표 수), 조표가 아니면 None.
+    오선 안에서 정해진 자리에 정해진 순서로 놓인 것만 센다. 오선 위 코드 이름(C♯7, E♭)의 올림표를 조표로 읽어
+    줄 중간부터 음이 반음씩 틀리던 것(악보 87개 중 48개)."""
+    shift = -2 if clef == "F" else 0
+    pos = lambda g: (s.bottom - g.y) / (s.sp / 2) - shift
+    accs = sorted((g for g in glyphs if (g.ch in SHARP or g.ch in FLAT) and -1.6 < pos(g) < 9.6), key=lambda g: g.x)
+    if accs:
+        kinds = {g.ch in SHARP for g in accs}
+        if len(kinds) != 1 or len(accs) > 7:
+            return None
+        order = KEY_SHARPS if kinds == {True} else KEY_FLATS
+        if any(abs(pos(g) - want) > 0.7 for g, want in zip(accs, order)):
+            return None
+        return len(accs) if kinds == {True} else -len(accs)
+    # 제자리표만 있으면 조표가 없어진 것 (제자리표도 조표 자리에 놓인다)
+    nats = sorted((g for g in glyphs if g.ch in NATURAL and -1.6 < pos(g) < 9.6), key=lambda g: g.x)
+    if nats and any(all(abs(pos(g) - want) <= 0.7 for g, want in zip(nats, order)) for order in (KEY_SHARPS, KEY_FLATS)):
+        return 0
+    return None
+
+
+def _over_note(dot, notes, sp):
+    """점이 다른 음의 바로 위·아래 한가운데 있으면 스타카토(부점은 음의 오른쪽, 음과 음 사이에 온다)."""
+    cx = dot.x + dot.w / 2
+    return any(abs(cx - x) < 0.25 * sp and 0.5 * sp < abs(dot.y - y) < 5 * sp for x, y in notes)
+
+
+def _rest_count(digs, x0, x1, sp):
+    """여러 마디 쉼표의 마디 수: 막대 한가운데 위의 숫자 덩어리. 옆에 있는 빠르기(♩ = 98) 숫자를 이어 붙여
+    '989마디'로 읽지 않게 붙어 있는 숫자끼리만 묶고 가운데 것을 고른다."""
+    groups = []
+    for x, d in digs:
+        if groups and x - groups[-1][-1][0] < 2.5 * sp:
+            groups[-1].append((x, d))
+        else:
+            groups.append([(x, d)])
+    if not groups:
+        return 0
+    mid = (x0 + x1) / 2
+    g = min(groups, key=lambda g: abs((g[0][0] + g[-1][0]) / 2 - mid))
+    if abs((g[0][0] + g[-1][0]) / 2 - mid) > max(3 * sp, 0.25 * (x1 - x0)):
+        return 0
+    return int("".join(d for _, d in g))
 
 
 def _time_digits(glyphs, s):
@@ -483,15 +570,19 @@ def measure_spans(bars, s, reader=None):
             spans.append((a, b))
         elif spans:
             spans[-1] = (spans[-1][0], b)
-    if reader is not None and len(spans) > 1 and spans[0][1] - spans[0][0] < 12 * s.sp:
+    if reader is not None and len(spans) > 1 and spans[0][1] - spans[0][0] < 24 * s.sp:
         a, b = spans[0]
         glyphs = reader.by_staff.get(id(s), [])
-        notes = [g for g in glyphs if a < g.x < b and (g.ch in HEADS or g.ch in RESTS)]
+        notes = [g for g in glyphs if a < g.x < b and (g.ch in HEADS or g.ch in RESTS or g.ch in MEASURE_REPEAT)]
         digits = [t for t in reader.pg.texts if a < t.x0 < b and s.top - 0.5 * s.sp < t.y1 < s.bottom + s.sp
                   and t.text.strip().isdigit()] if s.n != 5 else []
         bars = [f for f in reader.pg.fills if a < f[0] and f[2] < b and f[2] - f[0] > 2 * s.sp
                 and s.top < (f[1] + f[3]) / 2 < s.bottom] +                [h for h in reader.pg.hlines if a < h[0] and h[1] < b and h[3] >= 1.2 and s.top < h[2] < s.bottom]
-        if not notes and not digits and not bars:     # 여러 마디 쉼표 막대도 없을 때만
+        # 조표가 많고 박자표까지 있으면 이 칸이 꽤 넓다. 넓은 칸은 바로 뒤에 시작 도돌이표의 점 둘이 있을 때만
+        # (음표를 오선 밖에 적은 드럼 첫 마디를 버리지 않게)
+        dots = [g for g in reader.pg.glyphs if g.ch in DOTS and b < g.x < b + 3 * s.sp and s.top < g.y < s.bottom]
+        wide = b - a >= 12 * s.sp
+        if not notes and not digits and not bars and (not wide or len(dots) >= 2):     # 여러 마디 쉼표 막대도 없을 때만
             spans = spans[1:]
     return spans
 
@@ -532,13 +623,25 @@ def read_staff(reader, s, clef, key, time, texts):
         first_ev = min((g.x for g in mg if g.ch in HEADS or g.ch in RESTS), default=mx1)
         # 조표·박자표(마디 첫 음 앞, 어디에도 안 붙은 임시표)
         lead = [g for g in mg if g.x < first_ev]
-        accs = [g for g in lead if (g.ch in SHARP or g.ch in FLAT) and not _attached_acc(g, heads, sp)]
-        if accs:
-            k = sum(1 for g in accs if g.ch in SHARP) - sum(1 for g in accs if g.ch in FLAT)
-            if k != key:
-                m.key = key = k
-        elif any(g.ch in NATURAL and not _attached_acc(g, heads, sp) for g in lead) and key:
-            m.key = key = 0
+        # 줄 가운데에서 바뀌는 음자리표(건반 왼손에 흔하다): 첫 음 앞이면 이 마디부터, 뒤면 그 자리부터
+        turns = [(g.x, "G" if g.ch in CLEF_G else "F") for g in mg if (g.ch in CLEF_G or g.ch in CLEF_F)
+                 and clef in ("G", "F") and s.top - 2 * sp < g.y < s.bottom + 2 * sp]
+        if mi:
+            clef = next((c for x, c in reversed(turns) if x < first_ev), clef)
+        turns = [t for t in turns if t[0] >= first_ev]
+        if mi == 0:         # 시작 도돌이표 앞의 음자리표·조표·박자표 칸(마디로 치지 않은 곳)
+            lead = [g for g in glyphs if s.x0 - 2 <= g.x < mx0] + lead
+        free = [g for g in lead if not _attached_acc(g, heads, sp)]
+        k = key_signature(free, s, clef)
+        if k and mi == 0:
+            # 조표의 마지막 임시표가 첫 음 바로 앞 같은 높이면 그 음의 임시표처럼 보인다: 촘촘히 이어지면 조표로
+            line = [g for g in free if g.ch in SHARP or g.ch in FLAT]
+            for g in sorted((g for g in lead if g not in free), key=lambda g: g.x):
+                if 0 < g.x - max(q.x for q in line) < 1.5 * sp and key_signature(line + [g], s, clef):
+                    line.append(g)
+            k = key_signature(line, s, clef)
+        if k is not None and k != (key or 0):
+            m.key = key = k
         ts = _time_digits(lead, s)
         if ts is None and any(g.ch in TIME_C for g in lead):
             ts = (4, 4)
@@ -548,10 +651,11 @@ def read_staff(reader, s, clef, key, time, texts):
             m.time = time = ts
         if any(g.ch in MEASURE_REPEAT for g in mg) and not heads:
             m.repeat_of_prev = True
-        if mi == 0:
-            m.clef = clef
+        m.clef = clef
         length = time[0] * 96 // time[1] if time else 96
-        m.events = _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx0, mx1)
+        m.events = _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx0, mx1, turns)
+        if turns:
+            clef = turns[-1][1]     # 마디 끝에 그려진 음자리표는 다음 마디부터
         assign_voices(m.events, length, (s.top + s.bottom) / 2, sp)
         # 여러 마디 쉼표: 가운데 줄 높이의 굵은 가로 막대(채운 도형 또는 굵은 선) + 위의 숫자(글자 또는 Maestro 숫자)
         mid = (s.top + s.bottom) / 2
@@ -569,9 +673,9 @@ def read_staff(reader, s, clef, key, time, texts):
                     and s.top - 4 * sp < t.y1 <= s.top + 0.5 * sp]
             digs += [(g.x, SMUFL_DIGITS.get(g.ch) or g.ch) for g in reader.pg.glyphs
                      if (g.ch.isdigit() or g.ch in SMUFL_DIGITS) and s.top - 4 * sp < g.y <= s.top + 0.5 * sp]
-            digs = sorted(d for d in digs if x0 - sp < d[0] < x1 + sp)
-            if digs:
-                m.multirest = int("".join(d for _, d in digs))
+            count = _rest_count(sorted(d for d in digs if x0 - sp < d[0] < x1 + sp), x0, x1, sp)
+            if count:
+                m.multirest = count
                 m.events = [Event((x0 + x1) / 2, [], length, rest=True, full=True)]
                 break
         m.length = length
@@ -602,8 +706,7 @@ def _stem_for(h, stems, sp):
     return (best[1], best[2]) if best else (None, None)
 
 
-def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx0, mx1):
-    base = CLEF_BASE.get(clef or "G", 30)
+def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx0, mx1, turns=()):
     stems = [v for v in reader.stems if mx0 - 1 < v[0] < mx1 + 1 and v[2] > s.top - 7 * sp and v[1] < s.bottom + 7 * sp]
     # 1) 기둥별로 음표머리 묶기
     by_stem, loose = {}, []
@@ -662,7 +765,7 @@ def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx
         return in_repeat_space(g.y) and any(0 < v[0] - g.x < 2.5 * sp for v in thick) and any(
             o is not g and o.ch in DOTS and abs(o.x - g.x) < 0.5 and in_repeat_space(o.y) and abs(o.y - g.y) > 0.5 * sp for o in mg)
     for g in mg:
-        if g.ch not in DOTS or repeat_dot(g):
+        if g.ch not in DOTS or repeat_dot(g) or _over_note(g, [(n.x + n.w / 2, n.y) for e in events for n in e.notes], sp):
             continue
         best = None
         for e in events:
@@ -687,15 +790,15 @@ def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx
             e.dots = min(len(dots), 2)
             e.rest_y = g.y
             events.append(e)
-    # 드럼 열린 하이햇: x 머리 바로 위의 작은 'o' (닫힘 '+'는 기본값이라 따로 표시하지 않음)
+    # 드럼 하이햇: x 머리 바로 위의 작은 'o' = 열기, '+' = 닫기
     for g in mg:
-        if g.ch != "o":
+        if g.ch not in ("o", "+"):
             continue
         gx = g.x + g.w / 2
         cand = [n for e in events for n in e.notes
                 if n.ch in HEAD_X and abs(n.x + n.w / 2 - gx) < 0.8 * sp and 0 < n.y - g.y < 7 * sp]
         if cand:
-            min(cand, key=lambda n: n.y - g.y).open = True
+            setattr(min(cand, key=lambda n: n.y - g.y), "open" if g.ch == "o" else "closed", True)
     # 음이 있는 마디의 온쉼표는 다른 성부(드럼 베이스 쉼 등)가 비었다는 표시일 뿐 — 마디를 통째로 쉬게 하지 않는다
     if any(e.notes for e in events):
         events = [e for e in events if not e.full]
@@ -706,7 +809,7 @@ def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx
     accs = [g for g in mg if g.ch in SHARP or g.ch in FLAT or g.ch in NATURAL]
     for e in events:
         for n in sorted(e.notes, key=lambda n: n.x):
-            dia = base + n.pos
+            dia = CLEF_BASE.get(next((c for x, c in reversed(turns) if x < n.x), clef) or "G", 30) + n.pos
             a = next((g for g in accs if 0 < n.x - g.x < 3.2 * sp and abs(g.y - n.y) < 0.35 * sp), None)
             if a is not None:
                 n.acc = 1 if a.ch in SHARP else (-1 if a.ch in FLAT else 0)
@@ -714,6 +817,13 @@ def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx
             alt = alters.get(dia, keymap.get(STEPS[dia % 7], 0))
             n.midi = (dia // 7 + 1) * 12 + [0, 2, 4, 5, 7, 9, 11][dia % 7] + alt
     # 5) 길이
+    trem = set()
+    whole = [e for e in events if e.kind == "whole" and e.notes and not e.grace]
+    for a, b in zip(whole, whole[1:]):
+        bars = [f for f in reader.beams if f[0] > a.x + 0.5 * sp and f[2] < b.x + 0.5 * sp and f[2] - f[0] > 2 * sp
+                and s.top - 3 * sp < (f[1] + f[3]) / 2 < s.bottom + 3 * sp]
+        if b.x - a.x > 3 * sp and len(bars) >= 2:
+            trem |= {id(a), id(b)}
     for e in events:
         if e.rest:
             if not e.full:
@@ -722,6 +832,8 @@ def _measure_events(reader, s, mg, heads, sp, norm, length, clef, key, texts, mx
         d = HEAD_BASE[e.kind]
         if e.kind == "black":
             d = d / (2 ** e.nbeam)
+        elif e.nbeam or id(e) in trem:
+            d = d / 2       # 두 음 사이 트레몰로: 둘 다 전체 길이로 적지만 한 음은 그 반
         d *= 1.5 if e.dots == 1 else 1.75 if e.dots == 2 else 1
         e.dur = int(round(d))
     # 6) 셋잇단 숫자
@@ -882,19 +994,27 @@ def _tab_events(reader, t, digits, mx0, mx1, length, texts, glyphs):
     stems = [v for v in reader.stems if mx0 < v[0] < mx1 and v[2] - v[1] > sp and
              ((t.top - 0.5 < v[1] < t.bottom + 3 * sp and v[2] > t.bottom - 0.5 * sp) or
               (v[1] < t.top + 0.5 * sp and t.top - 3 * sp < v[2] < t.bottom + 0.5))]
+    # TAB 줄 사이에서 시작해 줄 사이에서 끝나는 짧은 기둥(맨 아랫줄 숫자의 위 기둥 등). 숫자에 닿은 것만 쓴다
+    inner = [v for v in reader.stems if mx0 < v[0] < mx1 and v[2] - v[1] > sp and v not in stems
+             and t.top - 3 * sp < v[1] and v[2] < t.bottom + 3 * sp]
     events = []
     used = set()
+    up_of = {}
     n_up = n_down = 0
     for x, lst, grace in cols:
         notes = [Note(0, d.x0, d.y, d.x1 - d.x0, "tab", string=d.string, fret=d.fret) for d in lst]
         e = Event(x, notes, grace=grace, up=False)
         lo, hi = max(d.y for d in lst), min(d.y for d in lst)
         # 숫자 끝에 닿은 기둥만: 아래로(맨 아래 숫자 밑에서 시작) 또는 위로(맨 위 숫자 위에서 끝남)
-        st = [v for v in stems if abs(v[0] - x) < 0.6 * sp and
-              (abs(v[1] - lo) < 1.3 * sp or abs(v[2] - hi) < 1.3 * sp)]
+        for group in (stems, inner):
+            st = [v for v in group if abs(v[0] - x) < 0.6 * sp and
+                  (abs(v[1] - lo) < 1.3 * sp or abs(v[2] - hi) < 1.3 * sp)]
+            if st:
+                break
         if st:
             e.stem = min(st, key=lambda v: abs(v[0] - x))
             used.add(e.stem)
+            up_of[id(e)] = abs(e.stem[2] - hi) < abs(e.stem[1] - lo)
             if (e.stem[1] + e.stem[2]) / 2 < (t.top + t.bottom) / 2:
                 n_up += 1
             else:
@@ -923,7 +1043,7 @@ def _tab_events(reader, t, digits, mx0, mx1, length, texts, glyphs):
             e.kind = "whole"
             continue
         x, y0, y1, _ = e.stem
-        up = (y0 + y1) / 2 < (t.top + t.bottom) / 2
+        up = up_of.get(id(e), (y0 + y1) / 2 < (t.top + t.bottom) / 2)
         end = y0 if up else y1
         lo, hi = (end - 0.3 * sp, end + 2.6 * sp) if up else (end - 2.6 * sp, end + 0.3 * sp)
         for bi, f in enumerate(reader.beams):
@@ -941,9 +1061,13 @@ def _tab_events(reader, t, digits, mx0, mx1, length, texts, glyphs):
         if e.notes:
             right = max(n.x + n.w for n in e.notes)
             cand = [g for g in glyphs if g.ch in DOTS and right < g.x < right + 1.5 * sp
-                    and t.top + 0.2 * sp < g.y < t.bottom + 0.2 * sp]
+                    # 첫째 줄 숫자의 부점은 맨 윗줄 바로 위에 찍힌다
+                    and min(t.top + 0.2 * sp, min(n.y for n in e.notes) - 0.9 * sp) < g.y < t.bottom + 0.2 * sp]
             # 끝 도돌이표의 점(같은 x에 위아래로 둘)을 부점으로 읽어 마디 끝 음이 점음표가 되던 것
+            cand = [g for g in cand if not _over_note(g, [(d.x, d.y) for d in ds], sp)]
             rep = {round(g.x, 1) for g in glyphs if g.ch in DOTS and t.top - 0.5 * sp < g.y < t.bottom + 0.5 * sp
+                   # 도돌이표의 점은 마디 맨 끝에만. 화음의 부점은 줄마다 쌓여 있어 간격만으로는 도돌이표와 같아 보인다
+                   and g.x > mx1 - 3 * sp
                    and sum(1 for o in glyphs if o.ch in DOTS and abs(o.x - g.x) < 0.5 and 2.0 < abs(o.y - g.y) < 3.5 * sp
                            and t.top - 0.5 * sp < o.y < t.bottom + 0.5 * sp) >= 1}
             dots = {round(g.x, 1) for g in cand if round(g.x, 1) not in rep}
@@ -951,6 +1075,9 @@ def _tab_events(reader, t, digits, mx0, mx1, length, texts, glyphs):
     for g in glyphs:
         if g.ch in RESTS and mx0 < g.x < mx1 and RESTS[g.ch]:
             e = Event(g.x, [], int(RESTS[g.ch] * 6), rest=True, kind="rest")
+            e.dots = min(len({round(d.x, 1) for d in glyphs if d.ch in DOTS and g.x + 0.3 * sp < d.x < g.x + g.w + 1.2 * sp
+                              and d.x < mx1 - 2 * sp and abs(d.y - g.y) < sp and not any(g.x < n.x < d.x for n in ds)}), 2)
+            e.dur = int(e.dur * (1.5 if e.dots == 1 else 1.75 if e.dots == 2 else 1))
             events.append(e)
     events.sort(key=lambda e: e.x)
     stemless = [e for e in events if not e.rest and e.stem is None and not e.grace]
@@ -963,7 +1090,8 @@ def _tab_events(reader, t, digits, mx0, mx1, length, texts, glyphs):
         d *= 1.5 if e.dots == 1 else 1.75 if e.dots == 2 else 1
         e.dur = int(round(d))
     _apply_tuplets(events, texts, t, sp, mx0, mx1, reader)
-    _stretch_plain_stems(events, mx1, length)
+    if not _fit_plain_stems(events, mx1, length):
+        _stretch_plain_stems(events, mx1, length)
     if stemless:
         # 기둥 없는 TAB(리듬 표시 없음): 남은 길이를 x 간격대로 나눈다
         known = sum(e.dur for e in events if not e.grace and e.dur)
@@ -977,9 +1105,36 @@ def _tab_events(reader, t, digits, mx0, mx1, length, texts, glyphs):
 LEGAL = [96, 72, 48, 36, 24, 18, 12, 9, 6, 3]
 
 
+def _fit_plain_stems(events, mx1, length):
+    """꼬리 없는 기둥은 4분·2분·온음표가 같은 모양이고, 점이 있으면 점4분·점2분이 같은 모양이다.
+    마디가 모자랄 때, 길이의 합이 마디와 꼭 맞는 조합 가운데 음 사이 간격과 가장 어울리는 것을 고른다. 맞는 조합이 없으면 False."""
+    real = [e for e in events if not e.grace]
+    if os.environ.get("BAND_SCORE_NO_STRETCH") or any(not e.dur for e in real) or sum(e.dur for e in real) >= length:
+        return False
+    free = [e for e in real if not e.rest and e.stem is not None and not e.nbeam and not e.tuplet and e.dur in (24, 36)]
+    if not free or len(free) > 6:
+        return False
+    rest = length - sum(e.dur for e in real if e not in free)
+    xs = sorted({e.x for e in real}) + [mx1]
+    gap = {id(e): next(x for x in xs if x > e.x) - e.x for e in real}
+
+    def cost(durs):
+        now = {id(e): d for e, d in zip(free, durs)}
+        # 악보의 간격은 길이보다 천천히 넓어진다(대략 0.6제곱)
+        v = [math.log(gap[id(e)]) - 0.6 * math.log(now.get(id(e), e.dur)) for e in real]
+        mean = sum(v) / len(v)
+        return sum((x - mean) ** 2 for x in v)
+    fits = [c for c in itertools.product(*[(24, 48, 96) if e.dur == 24 else (36, 72) for e in free]) if sum(c) == rest]
+    if not fits:
+        return False
+    for e, d in zip(free, min(fits, key=cost)):
+        e.dur = d
+    return True
+
+
 def _stretch_plain_stems(events, mx1, length):
     """TAB 리듬에서 꼬리·빔 없는 기둥은 4분음표로 읽지만, Finale TAB은 2분·온음표도 같은 기둥 하나로 그린다
-    (예: 너라는 별 기타 5마디 = 2분 화음 두 개). 그래서 '4분 + 4분'으로 읽혀 마디가 모자라고 끝에 쉼표가 채워졌다.
+    그래서 '4분 + 4분'으로 읽혀 마디가 모자라고 끝에 쉼표가 채워졌다.
     마디에 쉼표가 하나도 그려져 있지 않은데 길이가 모자라면, 꼬리 없는 기둥 음들의 길이를 다음 음까지의 간격대로 늘린다."""
     if os.environ.get("BAND_SCORE_NO_STRETCH"):
         return
@@ -1027,6 +1182,7 @@ class Unit:
     tab: Staff = None
     clef: str = None
     name: str = ""
+    role: str = ""      # 피아노 양손: "top"·"bottom"
 
     @property
     def sig(self):
@@ -1065,7 +1221,18 @@ def system_units(reader, system):
         name = " ".join(n for n in names if n)
         u.name = "" if re.search(r"[<>()]", name) else name
         out.append(u)
+    # 피아노 양손: 마디선이 두 오선을 꿰뚫는다. 단마다 오선 수가 달라도(Strings가 쓰일 때만 나옴) 어느 손인지 안다
+    for a, b in zip(out, out[1:]):
+        if a.kind == b.kind == "S" and a.role != "bottom" and _joined(pg, a.staff, b.staff):
+            a.role, b.role = "top", "bottom"
     return out
+
+
+def _joined(pg, a, b):
+    """두 오선을 한꺼번에 꿰뚫는 마디선이 둘 이상 있는가(단 맨 왼쪽 세로줄은 모든 오선을 묶으므로 뺀다)."""
+    xs = {round(x) for x, y0, y1, _ in pg.vlines
+          if x > a.x0 + 3 * a.sp and abs(y0 - a.top) < 1.5 and abs(y1 - b.bottom) < 1.5}
+    return len(xs) >= 2
 
 
 def _same_line(reader, s, t):
@@ -1086,10 +1253,13 @@ def _same_line(reader, s, t):
 class Instrument:
     def __init__(self, unit, index):
         self.sig = unit.sig
+        self.role = unit.role       # 피아노 양손이면 'top'·'bottom'
         self.name = unit.name
         self.index = index
         self.measures = {}          # 전체 마디 번호 → (unit, StaffMeasure)
         self.state = {}             # clef, key, time
+        self.program = 0            # 악보에 적힌 음색(GM 1부터, 0 = 모름)
+        self.follow = {}            # 쉬는 동안 다른 파트를 따라 바뀐 조표 {마디 번호: 조}
         self.n_strings = unit.tab.n if unit.tab else 0
 
 
@@ -1097,17 +1267,22 @@ def assign_units(instruments, units):
     """단의 악기 줄들을 지금까지의 악기 목록에 순서대로 짝짓는다(같은 모양·이름). 새 악기는 끼워 넣는다."""
     out = []
     pos = 0
+    paired = any(u.role == "top" for u in units)
     for u in units:
         found = None
-        for j in range(pos, len(instruments)):
-            ins = instruments[j]
-            if _sig_eq(ins.sig, u.sig) and (not u.name or not ins.name or _name_eq(u.name, ins.name)):
-                found = j
-                if ins.sig[1] is None and u.sig[1] is not None:
-                    ins.sig = u.sig         # 음자리표를 몰랐던 악기(쉬는 단에서 처음 나옴)
-                if not ins.name and u.name:
-                    ins.name = u.name
-                break
+        fits = [j for j in range(pos, len(instruments)) if (_sig_eq(instruments[j].sig, u.sig) or u.role and u.role == instruments[j].role) and
+                (not u.name or not instruments[j].name or _name_eq(u.name, instruments[j].name))]
+        same = [j for j in fits if instruments[j].role == u.role]
+        if same:
+            found = same[0]
+        elif fits and not (paired and (u.role or instruments[fits[0]].role)):
+            found = fits[0]
+        if found is not None:
+            ins = instruments[found]
+            if ins.sig[1] is None and u.sig[1] is not None:
+                ins.sig = u.sig         # 음자리표를 몰랐던 악기(쉬는 단에서 처음 나옴)
+            if not ins.name and u.name:
+                ins.name = u.name
         if found is None:
             ins = Instrument(u, len(instruments))
             instruments.insert(pos, ins)
@@ -1247,6 +1422,69 @@ def find_ties(pg, staff, measures, sp):
                     a.tie_start = b.tie_stop = True
                     n_ties += 1
     return n_ties
+
+
+BEND_MARK = re.compile(r"^\W*(?:[CDUHPS]|cho|full|port|gliss?|[½¼¾]|1/[24])\W*$", re.I)
+
+
+def find_tab_ties(pg, t, ms, pending):
+    """TAB의 붙임줄: 이웃한 두 박을 잇는 곡선이고 같은 줄·같은 프렛이면 다시 치지 않는다. 빗금(앞 화음 되풀이)도 마찬가지.
+    위에 C·D(초킹) 같은 글자가 있으면 붙임줄이 아니다. pending = 앞 단 끝에서 이어져 넘어온 {줄: 프렛}. 이 단 끝에서 넘어가는 것을 돌려준다."""
+    sp = t.sp
+    evs, sound, cur = [], [], {}
+    for m in ms:
+        if m.repeat_of_prev:
+            continue
+        for e in m.events:
+            if e.grace:
+                continue
+            if e.notes:
+                cur = {n.string: n.fret for n in e.notes}
+            evs.append(e)
+            sound.append({} if e.rest else cur)
+    if not evs:
+        return {}
+    curves = [c for c in pg.curves if c[2] - c[0] > 0.35 * sp and t.top - 3.5 * sp < c[1] and c[3] < t.bottom + 3.5 * sp
+              and c[0] > t.x0 and not any(BEND_MARK.match(x.text.strip()) and c[0] < (x.x0 + x.x1) / 2 < c[2]
+                                         and c[1] - 3 * sp < (x.y0 + x.y1) / 2 < c[3] for x in pg.texts)]
+    pairs, out = {}, {}
+    for c in curves:
+        mid = (c[0] + c[2]) / 2
+        i = max((k for k, e in enumerate(evs) if e.x < mid), default=-1)
+        near_a = i >= 0 and -sp < c[0] - evs[i].x < 3 * sp
+        if i + 1 < len(evs):
+            if -sp < evs[i + 1].x - c[2] < 3 * sp and (near_a or i < 0):
+                pairs.setdefault(i, []).append(c)
+        elif near_a and c[2] > ms[-1].x1 - 3 * sp:
+            pairs.setdefault(i, []).append(c)
+    for i, cs in pairs.items():
+        a = pending if i < 0 else sound[i]
+        if i + 1 == len(evs):
+            out = dict(a)
+            evs[i].tie_out = True
+            for n in evs[i].notes:
+                n.tie_start = True
+            continue
+        b = evs[i + 1]
+        if b.rest or not a or (i >= 0 and evs[i].rest):
+            continue
+        if b.slash:
+            b.tie_in = True
+            same = set(a)
+        else:
+            tied = [n for n in b.notes if n.fret >= 0 and a.get(n.string) == n.fret]
+            if len(cs) == 1 < len(tied):    # 화음에서 한 줄만 이어진 곳. 화음 전체는 위아래 바깥 줄 둘만 그리기도 해서, 둘 이상이면 모두 이어진 것
+                tied = {id(n): n for n in (min(tied, key=lambda n: min(abs(n.y - c[1]), abs(n.y - c[3]))) for c in cs)}.values()
+            same = set()
+            for n in tied:
+                n.tie_stop = True
+                same.add(n.string)
+        if i >= 0 and same:
+            evs[i].tie_out = True
+            for n in evs[i].notes:
+                if n.string in same:
+                    n.tie_start = True
+    return out
 
 
 # ---------------------------------------------------------------- 도돌이·괄호·D.S.
@@ -1400,6 +1638,7 @@ def read_score(path):
     marks = {}          # 전체 마디 번호 → 도돌이·괄호·D.S. 등
     open_ending = None  # 단 끝까지 이어져 다음 단에서 닫히는 괄호 번호
     pending_endings = []  # 단 끝에서 열린 채 끝난 괄호(이어지는 줄 없음): (번호, 그 단 끝 마디)
+    times = {}          # 전체 마디 번호 → 바뀐 박자
     systems = []        # [(page, system 번호, y0, y1, 첫 마디, 마디 수)]
     n_meas = 0
     title = ""
@@ -1426,6 +1665,14 @@ def read_score(path):
             if not nm:
                 continue
             owners = assign_units(instruments, units)
+            for t in pg.texts:          # 건반 음색 이름 '<Strings>'·'<E.Piano>' → 재생 악기
+                k = re.match(r"\W*<\s*([A-Za-z. ]+?)\s*>", t.text.strip())
+                prog = k and next((n for word, n in KEY_SOUNDS if word in k.group(1).lower().replace(".", "")), None)
+                near = [i for i, u in enumerate(units) if u.top - 1.7 * ref.sp < t.y0 < u.bottom + 9 * ref.sp]
+                if prog and near and units[near[-1]].kind == "S" and near[-1]:
+                    ins = owners[near[-1]]
+                    ins.program = ins.program or prog
+            before = {id(ins): ins.state.get("key") for ins in instruments}
             sys_marks = system_marks(pg, units, spans, open_ending)
             open_ending = sys_marks.pop("_open", None)
             close_prev = sys_marks.pop("_close_prev", None)
@@ -1459,6 +1706,7 @@ def read_score(path):
                             m.clef = "TAB" if not ms else None
                             ms.append(m)
                         st["time"] = time
+                        st["tab_tie"] = find_tab_ties(pg, u.tab, ms, st.get("tab_tie") or {})
                     else:
                         _attach_tab(ms, digits, u.staff.sp)
                         # 오선은 쉼표뿐인데 TAB에만 숫자가 있는 마디(오선과 TAB이 다른 성부를 적은 악보): TAB으로 읽는다
@@ -1494,10 +1742,30 @@ def read_score(path):
                         continue
                     e = min(evs, key=lambda e: abs(e.x - cx) if e.x >= cx - 2 * sp0 else 1e6 + abs(e.x - cx))
                     e.chord = (root, alt, kind, bass, balt)
+            # 박자표는 모든 파트가 같다. 이 단에서 숨은(쉬는) 파트도 바뀐 박자를 이어받게
+            now = next((ins.state["time"] for ins, u, _ in placed if ins.state.get("time")), None)
+            for ins in instruments:
+                if now and not any(ins is p[0] for p in placed):
+                    ins.state["time"] = now
+            # 조가 바뀌면 쉬는 파트도 함께 바뀐다. 카포 기타처럼 조가 다르게 적힌 파트는 바뀐 만큼이 아니라 그대로 둔다
+            for ins, u, _ in placed:
+                old, new = before.get(id(ins)), ins.state.get("key")
+                if ins.sig[1] == "perc" or u.staff is None or old is None or old == new:
+                    continue
+                for h in instruments:
+                    if h.sig[1] != "perc" and h.state.get("key") == old and not any(h is p[0] for p in placed):
+                        h.state["key"] = h.follow[n_meas] = new
+                break
             # 여러 마디 쉼표('N' 막대)는 N마디로 펼친다. 모든 파트가 같은 수만큼 늘어난다
             width = [max([ms[i].multirest for _, _, ms in placed if ms[i] is not None] + [1]) for i in range(nm)]
             off = [sum(width[:i]) for i in range(nm)]
+            for i in range(nm):
+                ts = next((ms[i].time for _, _, ms in placed if ms[i] is not None and ms[i].time), None)
+                if ts:
+                    times[n_meas + off[i]] = ts
             for ins, u, ms in placed:
+                if ins.sig[1] == "perc" and u.staff is not None:
+                    ins.state["hat"] = drum_marks(pg, u.staff, ms, ins.state.get("hat", ""))
                 for i, m in enumerate(ms):
                     if m is not None:
                         ins.measures[n_meas + off[i]] = (u, m)
@@ -1509,8 +1777,15 @@ def read_score(path):
                 if end:
                     marks.setdefault(n_meas + off[k] + width[k] - 1, {}).update(end)
             total = sum(width)
+            # 마디 경계의 가로 위치(쪽 너비에 대한 비율): 원본 보기가 단이 아니라 마디를 짚게. 여러 마디 쉼표는 고르게 나눈다
+            xs = []
+            for (a, b), w in zip(spans, width):
+                xs += [round((a + (b - a) * k / w) / pg.width, 4) for k in range(w)]
+            xs.append(round(spans[-1][1] / pg.width, 4))
             systems.append([pg.index, round(units[0].top / pg.height, 4), round(units[-1].bottom / pg.height, 4),
-                            n_meas, total])
+                            n_meas, total, xs,
+                            # 악기마다 이 단에서의 세로 자리(오선+TAB): 검토 화면이 그 파트만 잘라 보여 준다
+                            {id(ins): [round(u.top / pg.height, 4), round(u.bottom / pg.height, 4)] for ins, u, _ in placed}])
             n_meas += total
             prev_bottom = units[-1].bottom
     # 열린 채 단이 끝난 괄호: 다음 끝 도돌이표까지(그 전에 다른 괄호가 시작하면 단 끝에서) 이어진다
@@ -1540,7 +1815,49 @@ def read_score(path):
                     mk["ending_stop"] = (st[0], "stop")
                 break
     return {"instruments": instruments, "n_meas": n_meas, "systems": systems, "title": title, "capo": capo,
-            "pages": len(pages), "marks": marks}
+            "pages": len(pages), "marks": marks, "times": times}
+
+
+DRUM_MARK = re.compile(r"^\W*(?:(half)[\s-]*)?(?:(open|closed?)\s*h\W?h|h\W?h\W*\s*(open|closed?)|(ride|crash))\b", re.I)
+
+
+def drum_marks(pg, s, ms, mode):
+    """드럼 악보의 글자 표시 → 하이햇 자리 x가 무엇인지. 'Ride →'·'Open H.H →'는 그 글자 왼쪽 끝의 음부터 다음 표시까지,
+    화살표 없는 'ride'는 바로 밑의 음 하나만(음 왼쪽에 적었으면 그 뒤로 계속). 끝났을 때의 상태를 돌려준다."""
+    sp = s.sp
+    above = max((t.bottom for t in pg.staves if t.bottom < s.top), default=0)
+    marks, single = [], []
+    notes = [(m, n) for m in ms if m is not None for e in m.events for n in e.notes if n.ch in HEAD_X and n.pos >= 8]
+    for t in pg.texts:
+        k = DRUM_MARK.match(t.text.strip())
+        if not k or not (max(above, s.top - 11 * sp) < (t.y0 + t.y1) / 2 < s.top + 1.5 * sp) or t.x1 < s.x0 or t.x0 > s.x1:
+            continue
+        word = (k.group(2) or k.group(3) or k.group(4)).lower()
+        what = "half" if k.group(1) else "" if word.startswith("close") else word
+        cx = (t.x0 + t.x1) / 2
+        under = [n for _, n in notes if abs(n.x + n.w / 2 - cx) < 1.2 * sp]
+        if re.search("→|->|⇒", t.text) or not under:
+            marks.append((t.x0 - 1.2 * sp, what))
+        else:
+            single.append((under, what))
+    marks.sort()
+    for _, n in notes:
+        now = next((w for x, w in reversed(marks) if n.x >= x), mode)
+        if n.ch in HEAD_CIRCLE_X:
+            n.hat = "crash"
+        elif n.pos in (9, 10):
+            n.hat = "" if n.closed else now
+        elif n.pos == 11:
+            n.hat = "crash"         # 악보 판매 사이트는 크래시를 덧줄 위 칸에 적는다(차이나 자리로 읽지 않게)
+    for under, what in single:
+        for n in under:
+            n.hat = what
+    return marks[-1][1] if marks else mode
+
+
+# 건반 악보의 음색 이름 → GM 악기 번호(1부터). 앞의 것이 먼저
+KEY_SOUNDS = [("synth strings", 51), ("strings", 49), ("pad", 90), ("organ", 17), ("e piano", 5), ("epiano", 5),
+              ("synth piano", 6), ("piano", 1), ("synth", 91)]
 
 
 def _attach_tab(ms, digits, sp):
@@ -1601,6 +1918,9 @@ def _pitch_el(parent, midi, key):
     ET.SubElement(p, "octave").text = str(midi // 12 - 1)
 
 
+DRUM_GM = {"open": 46, "crash": 49, "ride": 51}     # 글자 표시로 정해진 심벌의 GM 타악기 번호
+
+
 def _note_el(mel, dur, midi=None, chord=False, rest=False, grace=False, voice=1, typ=None, dots=0, tuplet=0,
              tie_start=False, tie_stop=False, string=None, fret=None, lyrics=None, key=0, full=False, dead=False):
     n = ET.SubElement(mel, "note")
@@ -1622,6 +1942,11 @@ def _note_el(mel, dur, midi=None, chord=False, rest=False, grace=False, voice=1,
         ET.SubElement(n, "tie", type="stop")
     if tie_start:
         ET.SubElement(n, "tie", type="start")
+    hat = dead[4:] if isinstance(dead, str) and dead.startswith("hat:") else ""
+    if hat:
+        dead = True
+        if hat in DRUM_GM:
+            ET.SubElement(n, "instrument", id=f"{mel.get('_pid')}-I{DRUM_GM[hat]}")
     ET.SubElement(n, "voice").text = str(voice)
     if typ and not full:
         ET.SubElement(n, "type").text = typ
@@ -1644,6 +1969,9 @@ def _note_el(mel, dur, midi=None, chord=False, rest=False, grace=False, voice=1,
             tech = ET.SubElement(nots, "technical")
             ET.SubElement(tech, "string").text = str(string)
             ET.SubElement(tech, "fret").text = str(max(fret, 0))
+    if hat == "half":       # 편집기 약속(omr/drums.py와 같음)
+        nots = nots if nots is not None else ET.SubElement(n, "notations")
+        ET.SubElement(ET.SubElement(nots, "technical"), "other-technical").text = "half-open"
     for v, text in sorted((lyrics or {}).items()):
         ly = ET.SubElement(n, "lyric", number=str(v))
         ET.SubElement(ly, "syllabic").text = "single"
@@ -1678,8 +2006,13 @@ def _event_notes(e, ins, capo, key):
     out = []
     if tab and tuning:
         ties = {n.midi for n in e.notes if n.tie_start}, {n.midi for n in e.notes if n.tie_stop}
+        own = {n.string: n for n in e.notes if n.ch == "tab"}
         for d in sorted(tab, key=lambda d: -d.string):
             midi = tuning[d.string - 1] + capo + max(d.fret, 0) + 12
+            if d.string in own:
+                n = own[d.string]
+                out.append((midi, d.string, d.fret, n.tie_start, n.tie_stop, d.fret < 0))
+                continue
             # 오선 음과 같은 높이면 그 음의 붙임줄을 따른다
             out.append((midi, d.string, d.fret, midi in ties[0], midi in ties[1], d.fret < 0))
         return out
@@ -1690,6 +2023,8 @@ def _event_notes(e, ins, capo, key):
         # 드럼은 음높이 대신 오선 자리(맨 아랫줄 E4 기준)
         pitch = ("U", 30 + n.pos) if perc else n.midi
         head = "circle-x" if perc and n.open else (n.ch in HEAD_X or n.ch in MUTE_SLASH)
+        if perc and n.hat and not n.open:
+            head = "hat:" + n.hat
         out.append((pitch, None, None, n.tie_start, n.tie_stop, head))
     return out
 
@@ -1734,7 +2069,7 @@ def _write_measure(mel, m, ins, capo, key, length, n_strings):
                 notes = [(mi, s, f, ts, True, dd) for mi, s, f, ts, _, dd in prev_notes]
             if slash and prev_notes:
                 # 빗금 = 앞 화음을 다시 친다. x 빗금은 같은 줄을 뮤트로
-                notes = [(mi, s, f, False, False, dd or muted) for mi, s, f, _, _, dd in prev_notes]
+                notes = [(mi, s, f, e.tie_out and not muted, e.tie_in and not muted, dd or muted) for mi, s, f, _, _, dd in prev_notes]
             if not notes:
                 if e.grace:
                     continue
@@ -1825,6 +2160,10 @@ def part_name(ins, all_ins):
     band = any(i.n_strings or i.sig[1] == "perc" for i in all_ins)
     if ins is all_ins[0] and (band or len(plain) == 1):
         return "멜로디"         # 맨 위 오선(가사를 못 붙인 보컬 줄)
+    if ins.role:
+        return "건반 " + ("오른손" if ins.role == "top" else "왼손")
+    if any(i.role for i in all_ins):
+        return "스트링"         # 피아노 양손과 따로 놓인 오선(악보 판매 사이트: Strings·Pad·Synth)
     if len(plain) >= 2 and not band:
         return "건반 " + ("오른손" if ins.sig[1] != "F" else "왼손")
     return "오선"
@@ -1848,12 +2187,29 @@ def write_musicxml(score, path):
         name = part_name(ins, score["instruments"])
         names.append(name)
         ET.SubElement(sp, "part-name").text = name
+        prog = ins.program
+        if ins.role == "bottom" and pi and score["instruments"][pi - 1].role == "top":
+            prog = score["instruments"][pi - 1].program
+        if prog and not ins.n_strings:
+            ET.SubElement(ET.SubElement(sp, "score-instrument", id=f"{pid}-I1"), "instrument-name").text = name
+            mi = ET.SubElement(sp, "midi-instrument", id=f"{pid}-I1")
+            ET.SubElement(mi, "midi-channel").text = str(pi + 1 if pi < 9 else pi % 6 + 11)
+            ET.SubElement(mi, "midi-program").text = str(prog)
+        if ins.sig[1] == "perc":
+            gm = sorted({DRUM_GM[n.hat] for _, m in ins.measures.values() for e in m.events for n in e.notes
+                         if n.hat in DRUM_GM})
+            for g in gm:
+                ET.SubElement(ET.SubElement(sp, "score-instrument", id=f"{pid}-I{g}"), "instrument-name").text = str(g)
+            for g in gm:
+                mi = ET.SubElement(sp, "midi-instrument", id=f"{pid}-I{g}")
+                ET.SubElement(mi, "midi-channel").text = "10"
+                ET.SubElement(mi, "midi-unpitched").text = str(g + 1)
         pel = ET.SubElement(root, "part", id=pid)
         key, time, clef = None, None, None
         prev_page = None
         last_events = None
         for i in range(n_meas):
-            mel = ET.SubElement(pel, "measure", number=str(i + 1))
+            mel = ET.SubElement(pel, "measure", number=str(i + 1), _pid=pid)
             if i in sys_starts and i:
                 pg, _ = sys_starts[i]
                 ET.SubElement(mel, "print", **({"new-page": "yes"} if pg != prev_page else {"new-system": "yes"}))
@@ -1862,8 +2218,11 @@ def write_musicxml(score, path):
             mk = score["marks"].get(i, {})
             got = ins.measures.get(i)
             m = got[1] if got else None
-            nkey = m.key if m is not None and m.key is not None else (0 if key is None else None)
-            ntime = m.time if m is not None and m.time is not None else ((4, 4) if time is None else None)
+            # 이 단에 안 그려진(쉬는) 파트는 다른 파트의 조표를 따른다
+            nkey = m.key if m is not None and m.key is not None else ins.follow.get(i) if m is None else None
+            if nkey is None and key is None:
+                nkey = (ins.measures[min(ins.measures)][1].key if ins.measures else 0) or 0      # 처음엔 쉬다 나오는 파트
+            ntime = score["times"].get(i) or ((4, 4) if time is None else None)
             if ntime == time:
                 ntime = None
             if nkey == key:
@@ -1888,8 +2247,12 @@ def write_musicxml(score, path):
             else:
                 if not _write_measure(mel, m, ins, score["capo"], key, length, ins.n_strings):
                     bad += 1
+                if staff_tab_differ(m, ins, score["capo"]):
+                    mel.set("doubt", "staff-tab")
                 last_events = m.events
             _marks_end(mel, mk)
+    for mel in root.iter("measure"):
+        mel.attrib.pop("_pid", None)
     ET.indent(root)
     with open(path, "wb") as f:
         f.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
@@ -1902,7 +2265,25 @@ def write_musicxml(score, path):
 
 
 def layout(score):
-    return {"systems": [[p, y0, y1, first, n] for p, y0, y1, first, n in score["systems"]]}
+    part = {id(ins): i for i, ins in enumerate(score["instruments"])}
+    return {"systems": [[*x[:6], {str(part[k]): v for k, v in x[6].items() if k in part}] for x in score["systems"]]}
+
+
+def staff_tab_differ(m, ins, capo):
+    """오선 음과 TAB 음이 어긋나는 박이 있는 마디인지. TAB을 따라 쓰지만 둘 중 하나는 틀린 것이라(원본 오타 포함)
+    편집기의 검토 목록에 올린다. 옥타브 표기 관례는 악보마다 달라서 음 이름만 견준다."""
+    tuning = TUNINGS.get(ins.n_strings)
+    if not tuning:
+        return False
+    for e in m.events:
+        tab = getattr(e, "tab", None)
+        staff = [n.midi for n in e.notes if n.midi is not None and n.ch != "tab"]
+        if e.grace or not tab or not staff or len(tab) != len(staff) or any(d.fret < 0 for d in tab):
+            continue
+        names = sorted((tuning[d.string - 1] + d.fret) % 12 for d in tab)
+        if names != sorted(x % 12 for x in staff) and names != sorted((x - capo) % 12 for x in staff):
+            return True
+    return False
 
 
 def recognize(pdf_path, out_path):

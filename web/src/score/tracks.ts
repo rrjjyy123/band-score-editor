@@ -665,6 +665,9 @@ function avgPitch(track: Track): number {
   return n ? sum / n : 0;
 }
 
+/** 그림 인식이 아니라 PDF의 글자·선에서 바로 읽은 악보 (loadRecognized가 적어 둔다) */
+export const exactReadings = new WeakSet<Score>();
+
 function noteCount(track: Track): number {
   let n = 0;
   for (const s of track.staves) for (const b of staffBeats(s)) n += b.notes.length;
@@ -894,7 +897,9 @@ export function mergeGrandStaff(score: Score): boolean {
     const upper = score.tracks[i];
     const lower = score.tracks[i + 1];
     if (!single(upper) || !single(lower)) continue;
-    if (clefShare(upper, model.Clef.G2) < 0.6 || clefShare(lower, model.Clef.F4) < 0.6) continue;
+    // 벡터 PDF에서는 마디선이 두 오선을 꿰뚫는 것을 보고 양손을 확실히 안다 (왼손이 높은음자리표여도)
+    const hands = /^건반\s오른손$/.test(upper.name) && /^건반\s왼손$/.test(lower.name); // alphaTab이 공백을 NBSP로 바꾼다
+    if (!hands && (clefShare(upper, model.Clef.G2) < 0.6 || clefShare(lower, model.Clef.F4) < 0.6)) continue;
     // 보컬 + 베이스(오선)와 헷갈리지 않게: 이름이 건반이거나, 위 트랙이 화음을 많이 치거나, 그 위에 보컬 줄이 따로 있을 때만
     const chords = [...staffBeats(upper.staves[0])].filter((b) => b.notes.length >= 2).length;
     if (!keysName(upper) && !keysName(lower) && chords < 8 && i === 0) continue;
@@ -902,7 +907,7 @@ export function mergeGrandStaff(score: Score): boolean {
     score.tracks.splice(i + 1, 1);
     upper.name = '키보드';
     upper.shortName = '키보드';
-    upper.playbackInfo.program = 0;
+    if (!hands) upper.playbackInfo.program = 0; // 악보에 적힌 음색(E.Piano·Organ)이 있으면 그대로
     score.tracks.forEach((t, k) => (t.index = k));
     return true;
   }
@@ -923,7 +928,7 @@ export function tidyRecognized(score: Score, opts: { frets?: boolean; report?: s
   const clefs = fixClefsByRange(score);
   if (clefs) note(`음 높이와 맞지 않는 음자리표 ${clefs}마디를 고침`);
   // TAB 숫자를 읽은 기타·베이스: 원본 줄·프렛은 그대로, 못 읽은 음은 가까운 자리에 짚는다.
-  // (안 하면 프렛 없는 음 때문에 TAB을 그리지 못해 악보가 통째로 안 보였다: Golden 기타)
+  //
   if (opts.frets !== false)
     for (const t of score.tracks) {
       if (!t.staves.some(hasTabFrets)) continue;
@@ -951,7 +956,9 @@ export function tidyRecognized(score: Score, opts: { frets?: boolean; report?: s
   const max = Math.max(...counts);
   const removed: string[] = [];
   for (let i = score.tracks.length - 1; i >= 0; i--) {
-    if (score.tracks.length > 1 && counts[i] < Math.max(4, max * 0.05)) {
+    // 정확히 읽은(벡터) 악보에서는 음이 적어도 진짜 파트다(온음표만 끄는 스트링). 드럼의 '<2x>' 덧오선은 지금처럼 뺀다
+    const least = exactReadings.has(score) && !score.tracks[i].staves[0].isPercussion ? 1 : Math.max(4, max * 0.05);
+    if (score.tracks.length > 1 && counts[i] < least) {
       removed.push(score.tracks[i].name || `트랙 ${i + 1}`);
       score.tracks.splice(i, 1);
     }

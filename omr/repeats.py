@@ -103,7 +103,7 @@ def _brackets(ink, top, sp, x0, x1):
         if not hook(x + 1):
             continue
         # 셋잇단 괄호(┌─3─┐)와 가르기: 반복 괄호는 길고(마디 하나 이상), 셋잇단 괄호는 짧으며 가운데 '3'을 사이에 두고
-        # 같은 높이의 줄이 바로 이어진다 (Golden 보컬: 셋잇단 괄호 4개를 1·2번 괄호로 읽었음)
+        # 같은 높이의 줄이 바로 이어진다
         if w < 6 * sp:
             continue
         if any(k != j and abs(st[k, 1] - y) <= 3 and 0 < st[k, 0] - (x + w) <= 3 * sp for k in range(1, n)):

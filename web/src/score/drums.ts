@@ -200,6 +200,8 @@ export function kitForPosition(line: number, head: string, inst: number, halfOpe
   const diamond = /diamond/.test(head);
   if (diamond && line <= 0) return kit('D');
   if (halfOpen && line <= 0) return kit('Q');
+  if (line < 0 && inst === 51) return kit('R'); // 악보에 'Ride'라고 적힌 자리
+  if (line < 0 && inst === 49) return kit('C'); // ⊗ 머리, 덧줄 위 x
   if (line <= -3) return kit('N');
   if (line === -2) return kit('C');
   if (line === -1) return inst === 46 || head === 'circle-x' ? kit('O') : inst === 49 || inst === 57 ? kit('C') : kit('H');

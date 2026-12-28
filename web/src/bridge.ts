@@ -1,3 +1,5 @@
+import type { SourceSystem } from './ui/source-view';
+
 // exe(pywebview) 안에서는 Python 쪽 함수로 윈도우 파일 대화상자를 쓰고,
 // 개발용 브라우저에서는 파일 선택 창과 다운로드로 대신한다.
 
@@ -10,25 +12,28 @@ export interface OpenedFile {
 }
 
 export type FileKind = 'score' | 'pdf' | 'any';
-export type SaveKind = 'bscore' | 'gp' | 'musicxml' | 'mid' | 'png';
+export type SaveKind = 'bscore' | 'gp' | 'musicxml' | 'mid' | 'png' | 'wav';
 
 interface RecognizeResult {
   name: string;
   data: string;
   /** 인식한 원본 파일 경로와, 단마다 원본 쪽에서의 자리 (원본 보기용) */
   source?: string;
-  layout?: { systems: [number, number, number, number, number][] } | null;
+  layout?: { systems: SourceSystem[] } | null;
 }
 
 /** 인식 결과: MusicXML 내용 + 원본 위치 정보 */
 export interface Recognized extends OpenedFile {
   source?: string;
-  systems?: [number, number, number, number, number][];
+  systems?: SourceSystem[];
 }
 
 interface PyApi {
   open_file(kind: FileKind): Promise<{ name: string; path: string; data: string } | null>;
-  open_files(kind: 'any'): Promise<{ name: string; path: string; data: string }[]>;
+  open_files(kind: 'any' | 'pdf'): Promise<{ name: string; path: string; data: string }[]>;
+  join_scans(paths: string[]): Promise<{ name: string; path: string; data: string } | { error: string }>;
+  drop_joined(): Promise<boolean>;
+  save_beside(source: string, name: string, data: string): Promise<{ path: string } | { error: string }>;
   save_file(defaultName: string, data: string, kind: string): Promise<string | null>;
   recognize(path: string): Promise<RecognizeResult | { error: string } | { cancelled: true }>;
   recognize_bytes(name: string, data: string): Promise<RecognizeResult | { error: string } | { cancelled: true }>;
@@ -42,6 +47,9 @@ interface PyApi {
   autosave_read(): Promise<{ name: string; data: string; time: number } | null>;
   autosave_clear(): Promise<boolean>;
   omr_progress(): Promise<{ stage: string; percent: number }>;
+  save_begin(defaultName: string, kind: string): Promise<string | null>;
+  save_chunk(data: string): Promise<boolean>;
+  save_end(ok: boolean): Promise<string | null>;
   startup_file(): Promise<{ name: string; data: string } | null>;
   set_dirty(dirty: boolean): Promise<boolean>;
   mcp_wait(): Promise<unknown>;
@@ -136,17 +144,17 @@ export async function openFile(kind: FileKind): Promise<OpenedFile | null> {
   });
 }
 
-/** 여러 파일 고르기. PDF·이미지는 path만 있고 data는 비어 있음 (인식은 recognize로) */
-export async function openFiles(): Promise<OpenedFile[]> {
+/** 여러 파일 고르기. PDF·이미지는 path만 있고 data는 비어 있음 (인식은 recognize로). kind가 pdf면 PDF·사진만 */
+export async function openFiles(kind: 'any' | 'pdf' = 'any'): Promise<OpenedFile[]> {
   if (isDesktop()) {
-    const r = await window.pywebview!.api.open_files('any');
+    const r = await window.pywebview!.api.open_files(kind);
     return r.map(toOpened);
   }
   return new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
-    input.accept = ACCEPT.score;
+    input.accept = kind === 'pdf' ? ACCEPT.pdf : ACCEPT.score;
     input.onchange = async () => {
       const files = [...(input.files ?? [])];
       resolve(await Promise.all(files.map(async (f) => ({ name: f.name, data: new Uint8Array(await f.arrayBuffer()) }))));
@@ -156,12 +164,43 @@ export async function openFiles(): Promise<OpenedFile[]> {
   });
 }
 
+/** 한 곡을 나눠 찍은 파일들을 순서대로 PDF 하나로 묶는다 (데스크톱 전용) */
+export async function joinScans(files: OpenedFile[]): Promise<OpenedFile> {
+  const r = await window.pywebview!.api.join_scans(files.map((f) => f.path!));
+  if ('error' in r) throw new Error(r.error);
+  return toOpened(r);
+}
+
+/** joinScans가 방금 만든 묶음 PDF를 지운다 (인식을 취소했거나 실패했을 때) */
+export async function dropJoined(): Promise<void> {
+  await window.pywebview!.api.drop_joined();
+}
+
+/** 원본 파일 옆에 새 .bscore로 저장하고 경로를 돌려준다. 있는 파일은 덮어쓰지 않는다 (데스크톱 전용) */
+export async function saveBeside(source: string, name: string, data: Uint8Array): Promise<string> {
+  const r = await window.pywebview!.api.save_beside(source, name, toBase64(data));
+  if ('error' in r) throw new Error(r.error);
+  return r.path;
+}
+
 export const isScan = (name: string) => /\.(pdf|png|jpe?g)$/i.test(name);
 
 /** 저장한 경로(데스크톱) 또는 파일 이름(브라우저)을 돌려준다. 취소하면 null */
 export async function saveFile(defaultName: string, data: Uint8Array | string, kind: SaveKind): Promise<string | null> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-  if (isDesktop()) return window.pywebview!.api.save_file(defaultName, toBase64(bytes), kind);
+  if (isDesktop()) {
+    const api = window.pywebview!.api;
+    if (bytes.length < 8_000_000) return api.save_file(defaultName, toBase64(bytes), kind);
+    // 음원처럼 큰 파일은 한 번에 넘기면 멈추므로 나눠서 쓴다
+    if (!(await api.save_begin(defaultName, kind))) return null;
+    try {
+      for (let i = 0; i < bytes.length; i += 3_000_000) await api.save_chunk(toBase64(bytes.subarray(i, i + 3_000_000)));
+    } catch (e) {
+      await api.save_end(false);
+      throw e;
+    }
+    return api.save_end(true);
+  }
   const blob = new Blob([bytes as BlobPart], { type: 'application/octet-stream' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);

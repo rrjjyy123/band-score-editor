@@ -1951,6 +1951,10 @@ def _annotate_chord(chord, tuning, capo, shift=0):
     tab_notes = sorted(chord.tab, key=lambda n: tuning[n.string - 1] + max(n.fret, 0))
     els = sorted(chord.els, key=_note_midi)
     done = added = 0
+    # 오선 음과 TAB 음의 이름이 다르면 둘 중 하나를 잘못 읽은 것 → 편집기 검토 목록에 올리게 마디에 표시해 둔다
+    if len(tab_notes) == len(els) and all(n.fret >= 0 for n in tab_notes) and chord.parent is not None and chord.parent.tag == "measure":
+        if any((tuning[n.string - 1] + capo + n.fret + shift - _note_midi(el)) % 12 for n, el in zip(tab_notes, els)):
+            chord.parent.set("doubt", "staff-tab")
     for i, n in enumerate(tab_notes):
         midi = tuning[n.string - 1] + capo + max(n.fret, 0) + shift
         if i < len(els):
@@ -2102,13 +2106,35 @@ def write_tab_score(staves, path, title="", capo=0):
     return path
 
 
+def fold(tabs):
+    """엔진이 도는 동안 쪽 그림(참·거짓 배열)을 8분의 1로 접어 둔다. 6쪽이면 수백 MB라 엔진이 쓸 메모리를 뺏는다. 펴는 함수를 돌려준다."""
+    staves = tabs[0] if tabs else []
+    packed = {}     # 같은 쪽의 단들은 그림 하나를 같이 쓴다
+    for st in staves:
+        for name in ("_ink", "_clean"):
+            a = getattr(st, name, None)
+            if a is not None:
+                if id(a) not in packed:
+                    packed[id(a)] = (np.packbits(a, axis=1), a.shape, a)      # a를 들고 있어야 id가 겹치지 않는다
+                setattr(st, name, id(a))
+    packed = {k: (bits, shape) for k, (bits, shape, _) in packed.items()}
+
+    def unfold():
+        full = {k: np.unpackbits(bits, axis=1, count=shape[1]).astype(bool) for k, (bits, shape) in packed.items()}
+        for st in staves:
+            for name in ("_ink", "_clean"):
+                if isinstance(getattr(st, name, None), int):
+                    setattr(st, name, full[getattr(st, name)])
+        packed.clear()
+    return unfold
+
+
 def find(pdf_path, on_progress=None):
     """recognize()용: TAB을 찾아 읽는다. 없으면 None, 있으면 (staves, 페이지 크기, 카포)."""
     staves, five, sizes = analyze(pdf_path, on_progress)
     if not staves:
         return None
     # 덧줄이 많은 피아노 오선 등을 TAB으로 잘못 본 것 거르기: 진짜 TAB 악보는 숫자가 많고 단마다 TAB이 있다.
-    # (Golden 키보드: 숫자 6개짜리 가짜 TAB 때문에 왼손 오선이 기타 TAB으로 바뀌었음)
     notes = sum(len(m.notes) for st in staves for m in st.measures)
     if notes < 16 or (sum(five) and len(staves) < 0.25 * sum(five)):
         return None

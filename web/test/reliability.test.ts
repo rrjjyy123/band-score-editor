@@ -113,6 +113,19 @@ ${[0, 1, 2].map(() => note('begin') + note('continue') + note('end')).join('')}<
 </measure></part>
 <part id="P2"><measure number="1"><attributes><divisions>2</divisions></attributes><note><rest measure="yes"/><duration>8</duration><voice>1</voice></note></measure></part></score-partwise>`;
 
+  it('벡터로 정확히 읽은 악보: 음이 적은 스트링은 남기고, 피아노 양손은 음색을 지키며 한 트랙으로', () => {
+    const n = (step: string, oct: number, dur = 8, type = 'whole') => `<note><pitch><step>${step}</step><octave>${oct}</octave></pitch><duration>${dur}</duration><voice>1</voice><type>${type}</type></note>`;
+    const at = '<attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>';
+    const rest = '<note><rest measure="yes"/><duration>8</duration><voice>1</voice></note>';
+    const part = (id: number, body: (i: number) => string) => `<part id="P${id}">${Array.from({ length: 12 }, (_, i) => `<measure number="${i + 1}">${i ? '' : at}${body(i)}</measure>`).join('')}</part>`;
+    const inst = (id: number, name: string, prog: number) => `<score-part id="P${id}"><part-name>${name}</part-name><score-instrument id="P${id}-I1"><instrument-name>${name}</instrument-name></score-instrument><midi-instrument id="P${id}-I1"><midi-channel>${id}</midi-channel><midi-program>${prog}</midi-program></midi-instrument></score-part>`;
+    const busy = (o: number) => Array.from({ length: 8 }, () => n('C', o, 1, 'eighth')).join('');
+    const xml = `<?xml version="1.0"?><score-partwise version="4.0"><identification><encoding><software>band-score vector reader</software></encoding></identification><part-list>${inst(1, '보컬', 1)}${inst(2, '스트링', 49)}${inst(3, '건반 오른손', 5)}${inst(4, '건반 왼손', 5)}</part-list>${part(1, () => busy(5))}${part(2, (i) => (i < 2 ? n('E', 5) : rest))}${part(3, () => busy(5))}${part(4, () => busy(4))}</score-partwise>`;
+    const s = loadRecognized(new TextEncoder().encode(xml), settings);
+    tr.tidyRecognized(s);
+    expect(s.tracks.map((t) => [t.name, t.staves.length, t.playbackInfo.program])).toEqual([['보컬', 1, 0], ['스트링', 1, 48], ['키보드', 2, 4]]);
+  });
+
   it('자동 정리가 무엇을 했는지 목록으로 알려 줌', () => {
     const report: string[] = [];
     const s = loadRecognized(new TextEncoder().encode(over), settings, report);

@@ -2,6 +2,8 @@ import { importer, model, Settings } from '@coderline/alphatab';
 import { fillDrumBar, kitForPosition, type DrumHit } from './drums';
 import { applyDeadHeads, applySlashHeads } from './notes';
 import { restoreJumpWords, restoreSlashChords } from './musicxml';
+import type { Hint } from './review-state';
+import { exactReadings } from './tracks';
 
 // 악보 인식(Audiveris) 결과 MusicXML을 alphaTab으로 불러오기 전·후에 고치는 것들.
 
@@ -181,6 +183,7 @@ export function markBeamedTriplets(xml: string): string {
 export function loadRecognized(data: Uint8Array, settings: Settings, report?: string[]): model.Score {
   const xml = preprocessRecognizedXml(new TextDecoder().decode(data), report);
   const score = importer.ScoreLoader.loadScoreFromBytes(new TextEncoder().encode(xml), settings);
+  if (xml.slice(0, 4000).includes('band-score vector reader')) exactReadings.add(score);
   rebuildDrumsFromXml(score, xml);
   applySlashHeads(score);
   applyDeadHeads(score);
@@ -200,6 +203,33 @@ export function loadRecognized(data: Uint8Array, settings: Settings, report?: st
   if (partLabel.test(score.music.trim())) score.music = '';
   if (partLabel.test(score.artist.trim())) score.artist = '';
   return score;
+}
+
+/**
+ * 인식기·자동 정리가 스스로 미덥지 않게 여긴 마디 (검토 목록용).
+ * plain은 정리 전, tidy는 정리 후 악보. source[i] = MusicXML i번째 파트에서 나온 tidy 트랙 순번(지워졌으면 -1)
+ */
+export function recognitionHints(data: Uint8Array, plain: model.Score, tidy: model.Score, source: number[]): Hint[] {
+  const out: Hint[] = [];
+  const xml = new TextDecoder().decode(data);
+  [...xml.matchAll(/<part id="[^"]+">([\s\S]*?)<\/part>/g)].forEach((p, pi) => {
+    const track = source[pi] ?? -1;
+    if (track < 0) return;
+    [...p[1].matchAll(/<measure\b([^>]*)>([\s\S]*?)<\/measure>/g)].forEach((m, bar) => {
+      if (/\bdoubt="staff-tab"/.test(m[1])) out.push({ track, bar, text: '오선의 음과 TAB 숫자가 서로 다릅니다 (TAB을 따름)', weight: 0.6 });
+      if (/<words\b[^>]*>\s*리듬 추정\s*<\/words>/.test(m[2])) out.push({ track, bar, text: 'TAB 숫자 간격으로 리듬을 어림한 마디입니다', weight: 0.6 });
+    });
+  });
+  // 원본에서 '3'을 읽은 것이 아니라 박자를 맞추려고 셋잇단으로 바꾼 마디
+  const tuplets = (t: model.Track, i: number) => t.staves.reduce((n, st) => n + (st.bars[i]?.voices.reduce((k, v) => k + v.beats.filter((b) => b.hasTuplet).length, 0) ?? 0), 0);
+  source.forEach((track, pi) => {
+    const a = plain.tracks[pi];
+    const b = tidy.tracks[track];
+    if (!a || !b || b.staves[0]?.isPercussion) return;
+    for (let i = 0; i < tidy.masterBars.length; i++)
+      if (tuplets(b, i) > tuplets(a, i)) out.push({ track, bar: i, text: '박자를 맞추려고 셋잇단으로 바꾼 마디입니다. 원본에 3이 있는지 보세요', weight: 0.5 });
+  });
+  return out;
 }
 
 /** 예전 파일에 글자로 남은 '리듬 추정' 표시를 지운다. 지운 마디 번호(0부터)를 돌려준다 */

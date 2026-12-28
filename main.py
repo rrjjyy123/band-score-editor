@@ -127,6 +127,7 @@ SAVE_TYPES = {
     "musicxml": ("MusicXML (*.musicxml)",),
     "mid": ("MIDI (*.mid)",),
     "png": ("그림 (*.png)",),
+    "wav": ("음원 (*.wav)",),
 }
 RECENT_FILE = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "band-score", "recent.json")
 RECENT_MAX = 10
@@ -185,6 +186,30 @@ def read_file(path):
     return item
 
 
+def free_path(path):
+    """이미 있는 파일을 덮어쓰지 않는 이름: 곡.bscore가 있으면 곡 (2).bscore"""
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(path):
+        path = f"{stem} ({n}){ext}"
+        n += 1
+    return path
+
+
+def write_beside(source, name, data):
+    """원본 파일 옆에 새 파일로 쓴다. 그 폴더에 쓸 수 없으면(USB 잠금 등) 문서 폴더에. 쓴 경로를 돌려준다"""
+    last = None
+    for folder in (os.path.dirname(source), os.path.join(os.path.expanduser("~"), "Documents", "밴드 악보 편집기")):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            path = free_path(os.path.join(folder, os.path.basename(name)))
+            write_atomic(path, data)
+            return path
+        except OSError as e:
+            last = e
+    raise last
+
+
 class Api:
     """화면(JavaScript)에서 window.pywebview.api.* 로 부르는 함수들."""
 
@@ -193,9 +218,11 @@ class Api:
         self._progress = {"stage": "", "percent": 0}
         self._startup_path = startup_path
         self._dropped = []
+        self._joined = None  # 방금 여러 쪽을 묶어 만든 PDF
         self._dirty = False
         self._cancel = threading.Event()
         self._mcp = McpBridge()
+        self._saving = None
 
     def startup_file(self):
         """exe에 파일을 넘겨 실행했거나(파일을 exe 위로 끌어다 놓기 포함) 연결 프로그램으로 열었을 때 그 파일."""
@@ -275,11 +302,44 @@ class Api:
         return read_file(path)
 
     def open_files(self, kind):
-        """여러 파일 고르기 (밴드 총보 만들기). PDF를 고르면 path만 돌려주고 인식은 recognize()로 따로."""
+        """여러 파일 고르기 (밴드 총보 만들기, PDF·사진 읽기). PDF를 고르면 path만 돌려주고 인식은 recognize()로 따로."""
         types = PDF_TYPES if kind == "pdf" else (
             "악보 스캔 파일 (*.bscore;*.gp;*.gpx;*.gp5;*.musicxml;*.xml;*.mxl;*.pdf;*.png;*.jpg)", "모든 파일 (*.*)")
         paths = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True, file_types=types)
+        if kind == "pdf" and paths and len(paths) == 1:
+            remember(paths[0])
         return [read_file(path) for path in paths or []]
+
+    def join_scans(self, paths):
+        """한 곡을 나눠 찍은 사진·PDF를 순서대로 한 PDF로 묶어 첫 파일 옆에 둔다 (원본 보기가 나중에도 이 파일을 쓴다)"""
+        from omr.joinscans import join_scans
+
+        try:
+            data = join_scans(paths)
+            name = os.path.splitext(os.path.basename(paths[0]))[0] + f" 외 {len(paths) - 1}개 묶음.pdf"
+            self._joined = write_beside(paths[0], name, data)
+        except Exception as e:
+            return {"error": f"파일을 하나로 묶지 못했습니다: {e}"}
+        return read_file(self._joined)
+
+    def drop_joined(self):
+        """인식을 취소했거나 실패하면 방금 만든 묶음 PDF를 지운다 (join_scans가 만든 것만)"""
+        path, self._joined = self._joined, None
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return True
+
+    def save_beside(self, source, name, data):
+        """원본 PDF·사진 옆에 새 .bscore로 저장 (여러 파일을 한꺼번에 읽을 때). 있는 파일은 덮어쓰지 않는다"""
+        try:
+            path = write_beside(source, name, base64.b64decode(data))
+        except OSError as e:
+            return {"error": f"저장하지 못했습니다: {e}"}
+        remember(path)
+        return {"path": path}
 
     def save_file(self, default_name, data, kind):
         path = self._window.create_file_dialog(
@@ -295,6 +355,30 @@ class Api:
         if kind == "bscore":
             remember(path)
         return path
+
+    # 큰 파일(반주 음원)은 조각으로 나눠 받는다. 다 받을 때까지는 임시 파일에 써서 기존 파일을 지킨다
+    def save_begin(self, default_name, kind):
+        path = self._window.create_file_dialog(
+            webview.FileDialog.SAVE, save_filename=default_name, file_types=SAVE_TYPES.get(kind, ("모든 파일 (*.*)",)))
+        if not path:
+            return None
+        self._saving = path[0] if isinstance(path, (list, tuple)) else path
+        with open(self._saving + ".tmp~", "wb"):
+            pass
+        return self._saving
+
+    def save_chunk(self, data):
+        with open(self._saving + ".tmp~", "ab") as f:
+            f.write(base64.b64decode(data))
+        return True
+
+    def save_end(self, ok):
+        path, self._saving = self._saving, None
+        if ok:
+            os.replace(path + ".tmp~", path)
+            return path
+        os.remove(path + ".tmp~")
+        return None
 
     def omr_progress(self):
         return dict(self._progress)
